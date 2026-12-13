@@ -76,6 +76,15 @@ pub fn trace(msg: &str) {
             .ok()
             .map(Mutex::new)
     });
+    // Same rule as the EVM trace: a hosted endpoint carries its key in the
+    // path (`/<key>/solana-ws`), so any line quoting a URL is redacted.
+    let owned;
+    let msg: &str = if msg.contains("://") {
+        owned = crate::net::redact(msg);
+        &owned
+    } else {
+        msg
+    };
     if let Some(f) = f {
         // Both clocks. Elapsed answers "nothing happened for a minute"; the wall
         // clock is what lets a trace line be lined up against the session log,

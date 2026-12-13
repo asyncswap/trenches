@@ -495,6 +495,10 @@ pub struct Bot {
     pub virt: (f64, f64),
     pub eth: f64,
     pub token_bal: f64,
+    /// The quote asset we hold, when the pool prices in an ERC-20. This is what
+    /// a buy on such a pool actually spends — the native balance pays gas and
+    /// nothing else — so it is what the size comes out of.
+    pub quote_bal: f64,
     pub ready: bool,
     /// Spot price straight from slot0 (token per quote) — what `price()` falls
     /// back to when the reserves are zero. See `Market::spot`.
@@ -2171,6 +2175,9 @@ fn order_fields(o: &Order) -> Vec<String> {
         if let Some(t) = m.token_bal {
             self.token_bal = t;
         }
+        if let Some(q) = m.quote_bal {
+            self.quote_bal = q;
+        }
         self.last_read_ms = m.read_ms;
         // Ready tracks the same rule as the reserves above: any read that
         // actually asked about liquidity gets to say whether there is any.
@@ -2603,14 +2610,38 @@ fn order_fields(o: &Order) -> Vec<String> {
         // pool depth — a deep pool shouldn't force a trade bigger than your
         // wallet. Available = balance minus in-flight same-side spends minus a
         // gas buffer (buys pay gas from ETH too).
-        let balance_in = if buying { self.eth } else { self.token_bal };
+        // A pool priced in an ERC-20 is not bought with ETH: the curve, Portal
+        // or router pulls the QUOTE asset. Sizing off the native balance meant
+        // "10% of balance" spent a tenth of your ETH as though it were USDG.
+        let quote_addr = self.pool.quote.addr();
+        let erc20_quote = !quote_addr.is_zero();
+        // Nothing to buy WITH. A wallet holding only the gas token has none of
+        // the asset this pool is priced in, which is most wallets most of the
+        // time, and the buy would size to zero against a balance that is never
+        // going to appear. Convert what the buy was going to spend, then size
+        // from what actually arrived.
+        if buying && erc20_quote {
+            let gas_eth = 400_000.0 * self.gas_price / 1e18;
+            let spend_eth = ((self.eth - gas_eth).max(0.0)) * self.buy_frac;
+            let want = self.quote_from_eth(spend_eth);
+            if want > 0.0 && self.quote_bal < want {
+                self.fund_quote(provider, quote_addr, want, spend_eth).await;
+            }
+        }
+        let balance_in = match (buying, erc20_quote) {
+            (false, _) => self.token_bal,
+            (true, true) => self.quote_bal,
+            (true, false) => self.eth,
+        };
         let reserved: f64 = self
             .pending
             .iter()
             .filter(|p| p.side == Some(side))
             .map(|p| if buying { p.eth_amt } else { p.tok_amt })
             .sum();
-        let gas_buffer = if buying { 400_000.0 * self.gas_price / 1e18 } else { 0.0 };
+        // Gas is paid in the native asset. Holding it back out of a USDG balance
+        // reserves the wrong thing, in the wrong units.
+        let gas_buffer = if buying && !erc20_quote { 400_000.0 * self.gas_price / 1e18 } else { 0.0 };
         let available = (balance_in - reserved - gas_buffer).max(0.0);
         let frac = if buying { self.buy_frac } else { self.sell_frac };
         let mut amount_in = (balance_in * frac).min(available);
@@ -2695,6 +2726,12 @@ fn order_fields(o: &Order) -> Vec<String> {
                 PoolKind::PonsCurve { curve, quote } if quote != Address::ZERO => Some((quote, curve, "curve")),
                 PoolKind::Flap { portal, quote, .. } if quote != Address::ZERO => Some((quote, portal, "Portal")),
                 PoolKind::PancakeV3 { quote, .. } if quote != weth() => Some((quote, pancake_router(), "router")),
+                // Sushi's RouteProcessor pulls the quote the same way, and was
+                // missing here: a USDG-quoted pools.fun buy reverted inside
+                // transferFrom, which reads as the launch refusing the trade.
+                PoolKind::SushiV3 { quote, .. } if quote != weth() => {
+                    Some((quote, sushi_red_snwapper(), "router"))
+                }
                 _ => None,
             };
             if let Some((quote, curve, what)) = quote_pull {
@@ -2797,10 +2834,16 @@ fn order_fields(o: &Order) -> Vec<String> {
         // WRONG scaling a 6-dec token is off by 10^12.
         // Cap sells to the exact on-chain balance (f64 rounding → STF otherwise).
         let td = self.pool.token_decimals;
+        // `Wei::rounded` is 1e18, and it was used for the quote side of both a
+        // buy (amount in) and a sell (minimum out) regardless of what the pool
+        // is priced in. For USDG — 6 decimals — that is the 10^12 error this
+        // comment warns about, sitting in the code the comment is attached to.
+        // `Quote::Eth` reports 18, so an ETH-quoted pool is unchanged.
+        let qd = self.pool.quote.decimals();
         let (wei_in, wei_min) = if buying {
-            (Wei::rounded(amount_in), Wei::of_token(min_out, td))
+            (Wei::of_token(amount_in, qd), Wei::of_token(min_out, td))
         } else {
-            (Wei::of_token(amount_in, td), Wei::rounded(min_out))
+            (Wei::of_token(amount_in, td), Wei::of_token(min_out, qd))
         };
         let wei_in = wei_in.min(sell_cap);
 
@@ -3345,6 +3388,160 @@ fn order_fields(o: &Order) -> Vec<String> {
                 }
             }
         }
+    }
+
+    /// What `eth` of the native asset is worth in the pool's quote asset, at
+    /// the same rates the dashboard is already showing.
+    fn quote_from_eth(&self, eth: f64) -> f64 {
+        let q = self.pool.quote_usd;
+        let n = crate::pricing::native_usd();
+        if q <= 0.0 || n <= 0.0 || eth <= 0.0 {
+            0.0
+        } else {
+            eth * n / q
+        }
+    }
+
+    /// The Uniswap v3 fee tier where the quote asset trades against wrapped
+    /// native, or `None` if no such pool holds liquidity.
+    ///
+    /// Not cached: this is only asked when a buy is actually short of the quote
+    /// asset, which is rare, and a stale tier would route real money into a
+    /// pool that has since been abandoned.
+    async fn quote_weth_fee<P: Provider>(&self, provider: &P, quote: Address) -> Option<u32> {
+        if v3_factory().is_zero() || quote.is_zero() || quote == weth() {
+            return None;
+        }
+        let factory = IV3Factory::new(v3_factory(), provider);
+        // A stable against wrapped native lives at 500 or 3000 far more often
+        // than anywhere else, and every miss is a call spent against a limit.
+        for fee in [500u32, 3000, 10_000, 100] {
+            let Ok(p) = factory.getPool(quote, weth(), fee.try_into().unwrap()).call().await else {
+                continue;
+            };
+            if p.pool.is_zero() {
+                continue;
+            }
+            if IV3Pool::new(p.pool, provider).liquidity().call().await.map(|l| l._0 > 0).unwrap_or(false) {
+                return Some(fee);
+            }
+        }
+        None
+    }
+
+    /// Buy the pool's quote asset with native ETH, so a wallet holding only the
+    /// gas token can still trade a pool priced in something else.
+    ///
+    /// A USDG-quoted pool is bought with USDG — the curve, Portal or router
+    /// pulls that asset, not ETH. A wallet with none of it could not touch such
+    /// a pool at all: the app knew the price, the depth and the route, and the
+    /// buy still had nothing to spend.
+    ///
+    /// So convert first, through the same v3 router the app already uses to buy
+    /// any other token with ETH. It is a separate transaction, sent before the
+    /// trade and waited on, because the quote has to be in the wallet before
+    /// anything can pull it — one atomic hop is only possible on the router
+    /// venues, and not on a curve or the Portal.
+    ///
+    /// Returns the quote balance once it has settled.
+    async fn fund_quote<P: Provider>(
+        &mut self,
+        provider: &P,
+        quote: Address,
+        want_quote: f64,
+        spend_eth: f64,
+    ) -> f64 {
+        let qd = self.pool.quote.decimals();
+        // The LIVE balance, not the cached one: the cache is refreshed on a
+        // full market read, and converting against a stale zero would spend
+        // ETH that did not need spending.
+        let have = match IERC20::new(quote, provider).balanceOf(self.trader).call().await {
+            Ok(b) => units_to_f64(b._0, qd),
+            // Unanswered is not "empty". Converting on a failed read is how a
+            // wallet quietly ends up holding a stablecoin nobody asked for.
+            Err(e) => {
+                self.note(format!(
+                    "Could not read the {} balance. {}",
+                    self.pool.quote_sym,
+                    short_err(&e.to_string())
+                ));
+                return self.quote_bal;
+            }
+        };
+        self.quote_bal = have;
+        if have >= want_quote || want_quote <= 0.0 {
+            return have;
+        }
+        let Some(fee) = self.quote_weth_fee(provider, quote).await else {
+            self.note(format!(
+                "This coin is priced in {}, the wallet holds none, and there is no pool to convert into",
+                self.pool.quote_sym
+            ));
+            return have;
+        };
+        // Only the shortfall, in the same proportion of the ETH this buy was
+        // going to spend — a wallet already holding half of what it needs
+        // converts half as much.
+        let short = want_quote - have;
+        let eth_in = (spend_eth * (short / want_quote)).min(spend_eth);
+        if eth_in <= 0.0 {
+            return have;
+        }
+        // The trader's own slippage tolerance applies here too: this leg moves
+        // real money, and a conversion filled badly is a buy sized wrongly.
+        let min_out = short * self.slip_floor();
+        let wei_in = Wei::rounded(eth_in);
+        let data = crate::v3::v3_buy_calldata(
+            quote,
+            fee,
+            wei_in.raw(),
+            Wei::of_token(min_out, qd).raw(),
+            self.trader,
+        );
+        let label = format!("CONVERT {:.6} {} -> {}", eth_in, native_sym(), self.pool.quote_sym);
+        self.note(format!(
+            "This coin is priced in {}. Converting {:.6} {} first",
+            self.pool.quote_sym,
+            eth_in,
+            native_sym()
+        ));
+        // `side: None` on purpose — a conversion is not a trade. It moves no
+        // cost basis, counts toward no fill, and must not trip the duplicate
+        // guard that keeps two trades from being in flight at once.
+        let Some(hash) = self
+            .send_raw(
+                provider,
+                swap_router_02(),
+                data,
+                U256::from(wei_in.raw()),
+                label,
+                None,
+                eth_in,
+                0.0,
+            )
+            .await
+        else {
+            return have;
+        };
+        // Waited on, unlike a trade: the buy behind this cannot be built until
+        // the asset it spends is actually in the wallet.
+        for _ in 0..25u32 {
+            if provider.get_transaction_receipt(hash).await.ok().flatten().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let now = IERC20::new(quote, provider)
+            .balanceOf(self.trader)
+            .call()
+            .await
+            .map(|b| units_to_f64(b._0, qd))
+            .unwrap_or(have);
+        self.quote_bal = now;
+        if now <= have {
+            self.note(format!("The conversion did not land — no {} arrived", self.pool.quote_sym));
+        }
+        now
     }
 
     /// Open a v4 liquidity position sized to `eth_wei` at the current range.
@@ -3980,6 +4177,13 @@ pub struct Market {
     pub eth: Option<f64>,
     /// Balances, or None on a light read that did not ask for them.
     pub token_bal: Option<f64>,
+    /// The trader's balance of the pool's ERC-20 quote asset, in human units.
+    ///
+    /// `None` for an ETH-quoted pool, which has no separate asset to hold, and
+    /// on a light read that did not ask. A pool priced in USDG is bought with
+    /// USDG — the native balance says nothing about whether that buy can be
+    /// afforded, so it has to be read.
+    pub quote_bal: Option<f64>,
     pub ready: bool,
     /// Price implied by slot0's sqrtPrice alone (token per quote, human units).
     /// The reserve-ratio price is zero whenever ACTIVE liquidity is zero — but
@@ -4007,6 +4211,26 @@ pub struct Market {
     /// launch. Carried on the market read because that is the only place with
     /// both prices in hand at once.
     pub cross_rate: f64,
+}
+
+/// The trader's balance of a pool's ERC-20 quote asset, in human units.
+///
+/// `None` when the pool prices in native ETH — there is no separate asset to
+/// hold — and on a light read, which asks for no balances at all.
+async fn quote_balance<P: Provider>(
+    provider: &P,
+    pref: &PoolRef,
+    trader: Address,
+    full: bool,
+) -> Option<f64> {
+    let q = pref.quote.addr();
+    if !full || q.is_zero() {
+        return None;
+    }
+    crate::rpcstats::timed("balanceOf", IERC20::new(q, provider).balanceOf(trader).call())
+        .await
+        .ok()
+        .map(|b| units_to_f64(b._0, pref.quote.decimals()))
 }
 
 /// Read price/liquidity + balances for a pool. Standalone so a background task
@@ -4092,8 +4316,12 @@ async fn read_market_inner<P: Provider>(
             pref.quote.decimals(),
             pref.token_decimals
         ));
-        let eth = if full { native_balance(provider, trader).await } else { None };
+        let (eth, quote_bal) = tokio::join!(
+            async { if full { native_balance(provider, trader).await } else { None } },
+            quote_balance(provider, &pref, trader, full),
+        );
         return Ok(Market {
+            quote_bal,
             // Price is quote per token, the same orientation every other venue
             // reports, so the rest of the app needs no special case.
             sqrt_price: if t > 0.0 { (q / t).sqrt() } else { 0.0 },
@@ -4174,7 +4402,10 @@ async fn read_market_inner<P: Provider>(
             st.status,
             units_to_f64(st.progress, 18)
         ));
-        let eth = if full { native_balance(provider, trader).await } else { None };
+        let (eth, quote_bal) = tokio::join!(
+            async { if full { native_balance(provider, trader).await } else { None } },
+            quote_balance(provider, &pref, trader, full),
+        );
         let spot = if quote_per_token > 0.0 { 1.0 / quote_per_token } else { 0.0 };
         // After graduation the CURVE is empty by definition — `st.reserve` is
         // zero and every token has been distributed, so `raised` and
@@ -4236,6 +4467,7 @@ async fn read_market_inner<P: Provider>(
             }
         };
         return Ok(Market {
+            quote_bal,
             sqrt_price: if quote_per_token > 0.0 { quote_per_token.sqrt() } else { 0.0 },
             tick: 0,
             // Depth as a person reads it: what the curve has raised, and the
@@ -4296,12 +4528,16 @@ async fn read_market_inner<P: Provider>(
 
     let cb_tok = erc.balanceOf(trader);
     let cb_sup = erc.totalSupply();
-    let (eth_bal, tok_bal, gas_price, supply) = if full {
-        let (eth_bal, tok_bal, gas, sup) = tokio::join!(
+    // The quote asset, when the pool prices in one. Joined with the rest rather
+    // than asked afterwards: it is one more call on the same round trip, and a
+    // buy cannot be sized without it.
+    let (eth_bal, tok_bal, gas_price, supply, quote_bal) = if full {
+        let (eth_bal, tok_bal, gas, sup, qb) = tokio::join!(
             native_balance(provider, trader),
             crate::rpcstats::timed("balanceOf", cb_tok.call()),
             crate::rpcstats::timed("eth_gasPrice", provider.get_gas_price()),
             crate::rpcstats::timed("totalSupply", cb_sup.call()),
+            quote_balance(provider, &pref, trader, full),
         );
         let td = pref.token_decimals;
         (
@@ -4309,6 +4545,7 @@ async fn read_market_inner<P: Provider>(
             tok_bal.ok().map(|b| b._0),
             gas.map(|g| g as f64).unwrap_or(0.0),
             sup.map(|s| units_to_f64(s._0, td)).unwrap_or(0.0),
+            qb,
         )
     } else {
         // The cheap path skips the four balance/gas/supply reads — but it DID
@@ -4316,7 +4553,7 @@ async fn read_market_inner<P: Provider>(
         // both paths. They used to be zeroed on light reads, which meant price
         // depth and market cap only moved on every 8th poll; now the one
         // number that has to feel live updates at full poll rate.
-        (None, None, 0.0, 0.0)
+        (None, None, 0.0, 0.0, None)
     };
 
     // Normalize reserves to (quote-side r0, token-side r1) in HUMAN units, using
@@ -4413,6 +4650,7 @@ async fn read_market_inner<P: Provider>(
         r1,
         eth: eth_bal.map(wei_to_f64), // native ETH is always 18-dec
         token_bal: tok_bal.map(|t| units_to_f64(t, pref.token_decimals)),
+        quote_bal,
         ready: (r0 > 0.0 && r1 > 0.0) || one_sided,
         spot,
         one_sided,
@@ -5051,6 +5289,40 @@ pub fn burn_amounts(liquidity: f64, sqrt_p: f64, tick_lower: i32, tick_upper: i3
 ///   entire proceeds, while the money sat stranded in the basis forever.
 ///
 /// Returns `(inventory_consumed, cost)`.
+
+#[cfg(test)]
+mod quote_scaling_tests {
+    use super::*;
+
+    /// The quote side of a trade scales by the QUOTE asset's decimals.
+    ///
+    /// It scaled by 1e18 unconditionally — `Wei::rounded` on the amount a buy
+    /// spends and on the minimum a sell accepts — directly under a comment
+    /// warning that "with the WRONG scaling a 6-dec token is off by 10^12".
+    /// USDG is that 6-dec token, and this is that 10^12.
+    #[test]
+    fn a_stable_quoted_trade_scales_by_its_own_decimals() {
+        let usdg = Quote::Stable { token: Address::repeat_byte(0x11), decimals: 6 };
+        assert_eq!(Wei::of_token(25.0, usdg.decimals()).raw(), 25_000_000);
+
+        // What the old path produced for the same 25 USDG — a size a million
+        // million times over, which no wallet holds and no approval covers.
+        assert_eq!(Wei::rounded(25.0).raw(), 25_000_000_000_000_000_000);
+
+        // And an ETH-quoted pool is untouched by the fix: `Quote::Eth` reports
+        // 18, so the new path and the old one agree exactly.
+        assert_eq!(Wei::of_token(25.0, Quote::Eth.decimals()).raw(), Wei::rounded(25.0).raw());
+    }
+
+    /// A pool priced in an ERC-20 is identified by its quote carrying an
+    /// address — that is what decides which balance a buy spends.
+    #[test]
+    fn only_a_stable_quote_names_an_asset_to_hold() {
+        assert!(Quote::Eth.addr().is_zero(), "native is not something held separately");
+        let usdg = Quote::Stable { token: Address::repeat_byte(0x11), decimals: 6 };
+        assert!(!usdg.addr().is_zero(), "a stable-quoted pool spends a real token");
+    }
+}
 
 #[cfg(test)]
 mod basis_recovery_tests {

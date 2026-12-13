@@ -35,9 +35,11 @@ pub const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 /// swap out of USDC lands as native SOL rather than as a token account.
 pub const WSOL: &str = "So11111111111111111111111111111111111111112";
 
+/// The keyless Swap API. `quote-api.jup.ag/v6` was retired and no longer
+/// resolves — every swap through it failed before reaching Jupiter at all.
 fn api() -> String {
     std::env::var("TRENCHES_JUPITER_API")
-        .unwrap_or_else(|_| "https://quote-api.jup.ag/v6".to_string())
+        .unwrap_or_else(|_| "https://lite-api.jup.ag/swap/v1".to_string())
 }
 
 /// What a swap would give, before committing to it.
@@ -70,8 +72,11 @@ pub async fn quote(
     amount: u64,
     slippage_bps: u32,
 ) -> eyre::Result<Quote> {
+    // `asLegacyTransaction` on the QUOTE too: it limits the route to one that
+    // fits a legacy transaction. Asking only at /swap got a three-hop route
+    // that could not be built the way this app signs.
     let url = format!(
-        "{}/quote?inputMint={in_mint}&outputMint={out_mint}&amount={amount}&slippageBps={slippage_bps}",
+        "{}/quote?inputMint={in_mint}&outputMint={out_mint}&amount={amount}&slippageBps={slippage_bps}&asLegacyTransaction=true",
         api()
     );
     let resp = tokio::time::timeout(
@@ -100,9 +105,9 @@ pub async fn quote(
 
 /// Turn a quote into a signed, simulated, submitted swap. Returns the
 /// signature.
-pub async fn execute(rpc: &Rpc, signer: &Keypair, q: &Quote) -> eyre::Result<String> {
+pub async fn execute(rpc: &Rpc, signer: &Keypair, q: &Quote, cu_price_micro: u64) -> eyre::Result<String> {
     let me = signer.pubkey();
-    let body = json!({
+    let mut body = json!({
         "quoteResponse": q.raw,
         "userPublicKey": me.to_string(),
         // Native SOL in and out, rather than leaving a wrapped-SOL account
@@ -113,7 +118,14 @@ pub async fn execute(rpc: &Rpc, signer: &Keypair, q: &Quote) -> eyre::Result<Str
         // may route slightly worse for it; being able to inspect what we sign
         // is worth more than the last basis point.
         "asLegacyTransaction": true,
+        // Sized to the route rather than a flat ceiling.
+        "dynamicComputeUnitLimit": true,
     });
+    // The same priority the app's own trades pay, so a routed trade does not
+    // queue behind them.
+    if cu_price_micro > 0 {
+        body["computeUnitPriceMicroLamports"] = json!(cu_price_micro);
+    }
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         reqwest::Client::new().post(format!("{}/swap", api())).json(&body).send(),

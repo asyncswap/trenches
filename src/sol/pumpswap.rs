@@ -110,12 +110,51 @@ impl Pool {
 
     /// The non-SOL side — the coin this pool actually trades.
     pub fn coin_mint(&self) -> Option<Pubkey> {
-        match (self.is_sol_based(), self.is_sol_quoted()) {
+        self.coin_against(&NATIVE_MINT)
+    }
+
+    /// The side that is not `asset` — the coin, when the pool prices it in
+    /// `asset`. `None` when `asset` is on both sides or neither.
+    pub fn coin_against(&self, asset: &Pubkey) -> Option<Pubkey> {
+        match (self.base_mint == *asset, self.quote_mint == *asset) {
             (true, false) => Some(self.quote_mint),
             (false, true) => Some(self.base_mint),
             _ => None,
         }
     }
+}
+
+/// How a pool quoted in something other than SOL reaches a SOL price.
+///
+/// pump.fun launches coins against PUMP as well as SOL, and those graduate into
+/// a PumpSwap pool with no SOL side at all. Everything here counts in SOL, so
+/// such a pool is priced as if its quote were SOL at an exchange rate, and that
+/// rate comes from the quote token's own SOL pool: its two vault balances.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bridge {
+    /// What the coin's pool is quoted in — PUMP, for the launches that
+    /// prompted this.
+    pub asset: Pubkey,
+    /// That token's own SOL pool vaults. Their balances are the exchange rate.
+    pub sol_vault: Pubkey,
+    pub asset_vault: Pubkey,
+}
+
+impl Bridge {
+    /// Lamports per raw unit of the bridge asset, from its SOL pool's vaults.
+    /// Raw over raw, so the asset's decimals cancel out and never need reading.
+    pub fn rate(sol_raw: u64, asset_raw: u64) -> f64 {
+        if asset_raw == 0 { 0.0 } else { sol_raw as f64 / asset_raw as f64 }
+    }
+}
+
+/// A coin's deepest pool, and — when that pool has no SOL side — the bridge
+/// that prices its quote in SOL.
+pub struct Market {
+    pub key: Pubkey,
+    pub pool: Pool,
+    pub virtual_quote: i128,
+    pub bridge: Option<Bridge>,
 }
 
 /// The prefix of `GlobalConfig` we need: the protocol fee recipients.
@@ -200,47 +239,193 @@ pub fn coin_creator_vault_authority(coin_creator: &Pubkey) -> Pubkey {
 pub fn pool_v2_pda(base_mint: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"pool-v2", base_mint.as_ref()], &PUMP_AMM_PROGRAM).0
 }
+/// The pool pump's own `migrate` creates when a coin graduates:
+/// `["pool", 0u16 LE, creator, base_mint, WSOL]`, where `creator` is the pump
+/// program's `["pool-authority", mint]` PDA. Derivable from the mint alone, so
+/// a graduated coin's market is one account read rather than a program scan.
+pub fn canonical_pool_pda(mint: &Pubkey) -> Pubkey {
+    let authority =
+        Pubkey::find_program_address(&[b"pool-authority", mint.as_ref()], &super::PUMP_PROGRAM).0;
+    Pubkey::find_program_address(
+        &[b"pool", &0u16.to_le_bytes(), authority.as_ref(), mint.as_ref(), NATIVE_MINT.as_ref()],
+        &PUMP_AMM_PROGRAM,
+    )
+    .0
+}
 pub fn fee_config_pda() -> Pubkey {
     Pubkey::find_program_address(&[b"fee_config", &FEE_CONFIG_SEED], &PUMP_FEES_PROGRAM).0
 }
 
 // ---- discovery -----------------------------------------------------------
 
-/// Find the SOL-quoted AMM pool for `mint`.
+/// Find the SOL-quoted AMM pool for `mint`, refusing a coin that only trades
+/// against another token. See `find_market` for the one that bridges.
+pub async fn find_pool(rpc: &Rpc, mint: &Pubkey) -> eyre::Result<(Pubkey, Pool, i128)> {
+    let m = find_market(rpc, mint).await?;
+    if let Some(b) = m.bridge {
+        eyre::bail!("this coin's PumpSwap pool is paired against {}, not SOL", short(&b.asset));
+    }
+    Ok((m.key, m.pool, m.virtual_quote))
+}
+
+/// Find the market for `mint`: its deepest SOL pool, or failing that, its
+/// deepest pool quoted in a token that itself has a SOL pool (PUMP).
 ///
 /// The pool PDA is seeded with `(index, creator, base_mint, quote_mint)` and we
-/// know only the mint, so this filters `getProgramAccounts` by account size plus
-/// a memcmp on `base_mint`. Picks the deepest pool when a coin has several.
-pub async fn find_pool(rpc: &Rpc, mint: &Pubkey) -> eyre::Result<(Pubkey, Pool, i128)> {
+/// know only the mint, so this filters `getProgramAccounts` by discriminator
+/// plus a memcmp on the mint.
+pub async fn find_market(rpc: &Rpc, mint: &Pubkey) -> eyre::Result<Market> {
+    let pools = scan(rpc, mint).await?;
+    let total = pools.len();
+    let (sol, other): (Vec<_>, Vec<_>) =
+        pools.into_iter().partition(|(_, p, _)| p.sol_paired() && p.coin_mint() == Some(*mint));
+    if !sol.is_empty() {
+        let (key, pool, virtual_quote) = deepest_sol(rpc, sol).await;
+        return Ok(Market { key, pool, virtual_quote, bridge: None });
+    }
+    if total == 0 {
+        eyre::bail!("not a pump.fun coin — no PumpSwap pool exists for this mint");
+    }
+    // No SOL side anywhere: price through the quote token's own SOL pool.
+    // Most-pooled asset first — that is the market people actually trade.
+    let mut assets: Vec<(Pubkey, usize)> = Vec::new();
+    for (_, p, _) in &other {
+        let Some(a) = p.coin_against(mint) else { continue };
+        match assets.iter_mut().find(|(m, _)| *m == a) {
+            Some((_, n)) => *n += 1,
+            None => assets.push((a, 1)),
+        }
+    }
+    assets.sort_by(|a, b| b.1.cmp(&a.1));
+    for (asset, _) in &assets {
+        let Ok(bridge) = bridge_for(rpc, asset).await else { continue };
+        let cands: Vec<(Pubkey, Pool, i128)> =
+            other.iter().filter(|(_, p, _)| p.coin_against(mint) == Some(*asset)).cloned().collect();
+        // Deepest by the bridge asset actually in the pool — same reasoning as
+        // SOL pools: LP supply is not comparable between pools.
+        let vaults: Vec<Pubkey> = cands
+            .iter()
+            .map(|(_, p, _)| if p.base_mint == *asset { p.pool_base_token_account } else { p.pool_quote_token_account })
+            .collect();
+        let depth = rpc.token_balances(&vaults).await.unwrap_or_default();
+        let best = cands
+            .into_iter()
+            .enumerate()
+            .max_by_key(|(i, _)| depth.get(*i).copied().flatten().unwrap_or(0))
+            .map(|(_, c)| c);
+        if let Some((key, pool, virtual_quote)) = best {
+            return Ok(Market { key, pool, virtual_quote, bridge: Some(bridge) });
+        }
+    }
+    // Say which of the failures it is. "no SOL-quoted pool" reads as a
+    // transient lookup problem when usually the coin simply trades against
+    // something this bot cannot price.
+    match assets.first() {
+        Some((a, _)) => eyre::bail!(
+            "this coin's PumpSwap pool is paired against {}, which has no SOL pool to price it through",
+            short(a)
+        ),
+        None => eyre::bail!("this coin has a PumpSwap pool, but it is not paired against SOL"),
+    }
+}
+
+/// Every PumpSwap pool holding `mint`, on either side.
+async fn scan(rpc: &Rpc, mint: &Pubkey) -> eyre::Result<Vec<(Pubkey, Pool, i128)>> {
     // Look for the coin on BOTH sides. A PumpSwap pool may be created either way
     // round, and searching only the base slot hid ~78% of SOL pools on mainnet —
     // every one of them reported as "not a pump.fun coin".
-    // Base side first, quote side only if it missed.
+    // Base side first, quote side only if it found no SOL pool.
     //
     // These used to run together, which meant two program scans for every
     // lookup — on the one call providers throttle hardest. Most pools list the
     // coin as base, so the second scan is usually wasted work, and the cost of
     // getting it wrong is one extra round-trip rather than a refused request.
-    let mut accounts =
-        rpc.program_accounts_memcmp(&PUMP_AMM_PROGRAM, &DISC_POOL, POOL_BASE_MINT_OFFSET, mint)
-            .await?;
-    if accounts.is_empty() {
-        accounts = rpc
-            .program_accounts_memcmp(&PUMP_AMM_PROGRAM, &DISC_POOL, POOL_QUOTE_MINT_OFFSET, mint)
-            .await?;
-    }
-    let total = accounts.len();
-    let mut candidates: Vec<(Pubkey, Pool, i128)> = Vec::new();
-    for (key, data) in accounts {
-        let Ok(pool) = Pool::decode(&data) else { continue };
-        let virtual_quote = Pool::virtual_quote_reserves(&data);
-        // Exactly one side must be SOL, and the other must be this coin.
-        if !pool.sol_paired() || pool.coin_mint() != Some(*mint) {
-            continue;
+    // "Found no SOL pool", not "found nothing": a coin sitting as base in some
+    // other pair used to skip the scan that would have found its SOL market.
+    //
+    // Canonical pool first. Every graduated pump.fun coin has one at an
+    // address derived from the mint, and it is where the volume is. A scan of
+    // a program this size is refused outright by some providers ("Too many
+    // accounts requested ... use getProgramAccountsV2"), so it is kept for
+    // coins with no canonical pool rather than paid on every lookup.
+    let canonical = canonical_pool_pda(mint);
+    if let Ok(Some((data, _))) = rpc.account(&canonical).await {
+        if let Ok(pool) = Pool::decode(&data) {
+            if pool.sol_paired() && pool.coin_mint() == Some(*mint) {
+                return Ok(vec![(canonical, pool, Pool::virtual_quote_reserves(&data))]);
+            }
         }
-        candidates.push((key, pool, virtual_quote));
     }
+    let decode = |accounts: Vec<(Pubkey, Vec<u8>)>| -> Vec<(Pubkey, Pool, i128)> {
+        accounts
+            .into_iter()
+            .filter_map(|(key, data)| {
+                let pool = Pool::decode(&data).ok()?;
+                Some((key, pool, Pool::virtual_quote_reserves(&data)))
+            })
+            .collect()
+    };
+    let mut pools = decode(
+        rpc.program_accounts_memcmp(&PUMP_AMM_PROGRAM, &DISC_POOL, POOL_BASE_MINT_OFFSET, mint)
+            .await?,
+    );
+    let has_sol = |ps: &[(Pubkey, Pool, i128)]| ps.iter().any(|(_, p, _)| p.sol_paired() && p.coin_mint() == Some(*mint));
+    if !has_sol(&pools) {
+        pools.extend(decode(
+            rpc.program_accounts_memcmp(&PUMP_AMM_PROGRAM, &DISC_POOL, POOL_QUOTE_MINT_OFFSET, mint)
+                .await?,
+        ));
+    }
+    Ok(pools)
+}
 
+/// A mint as people recognise it: PUMP by name, anything else shortened.
+fn short(m: &Pubkey) -> String {
+    if *m == PUMP_MINT {
+        "PUMP".to_string()
+    } else {
+        let s = m.to_string();
+        format!("{}…", &s[..6])
+    }
+}
+
+/// pump.fun's own token — the non-SOL quote its launches use.
+pub const PUMP_MINT: Pubkey = solana_pubkey::pubkey!("pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn");
+
+/// The SOL pool that prices `asset`, found once per session. Its vault
+/// addresses never change, and the scan that finds them is the call providers
+/// throttle hardest — every PUMP-quoted coin would otherwise repeat it.
+async fn bridge_for(rpc: &Rpc, asset: &Pubkey) -> eyre::Result<Bridge> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<Pubkey, Bridge>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(b) = cache.lock().ok().and_then(|c| c.get(asset).copied()) {
+        return Ok(b);
+    }
+    // SOL pools only — a bridge is one hop, never a chain of them.
+    let sol: Vec<_> = scan(rpc, asset)
+        .await?
+        .into_iter()
+        .filter(|(_, p, _)| p.sol_paired() && p.coin_mint() == Some(*asset))
+        .collect();
+    if sol.is_empty() {
+        eyre::bail!("{} has no SOL pool", short(asset));
+    }
+    let (_, p, _) = deepest_sol(rpc, sol).await;
+    let b = if p.is_sol_based() {
+        Bridge { asset: *asset, sol_vault: p.pool_base_token_account, asset_vault: p.pool_quote_token_account }
+    } else {
+        Bridge { asset: *asset, sol_vault: p.pool_quote_token_account, asset_vault: p.pool_base_token_account }
+    };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(*asset, b);
+    }
+    Ok(b)
+}
+
+/// The deepest of a coin's SOL pools.
+async fn deepest_sol(rpc: &Rpc, candidates: Vec<(Pubkey, Pool, i128)>) -> (Pubkey, Pool, i128) {
     // Rank by the SOL actually in the pool, not by `lp_supply`.
     //
     // LP supply is set by whatever the first depositor put in, so it is not
@@ -271,35 +456,8 @@ pub async fn find_pool(rpc: &Rpc, mint: &Pubkey) -> eyre::Result<(Pubkey, Pool, 
             best = Some((key, pool, vq, depth));
         }
     }
-    // Say which of the two failures it is. "no SOL-quoted pool" reads as a
-    // transient lookup problem when usually the coin simply isn't a pump coin
-    // and trades on a DEX this bot doesn't speak.
-    if let Some((k, p, vq, _)) = best {
-        return Ok((k, p, vq));
-    }
-    if total == 0 {
-        eyre::bail!("not a pump.fun coin — no PumpSwap pool exists for this mint");
-    }
-    eyre::bail!("this coin has a PumpSwap pool, but it is not paired against SOL")
-}
-
-/// Live reserves: `(base tokens, quote SOL)` read from the pool's token accounts.
-/// Live reserves as `(SOL, coin)` — by MEANING, not by pool slot, so callers
-/// cannot accidentally price an inverted pool upside down.
-pub async fn reserves(rpc: &Rpc, pool: &Pool, token_decimals: u8) -> eyre::Result<(f64, f64)> {
-    let (base_raw, quote_raw) = tokio::join!(
-        rpc.token_balance(&pool.pool_base_token_account),
-        rpc.token_balance(&pool.pool_quote_token_account),
-    );
-    let (sol_raw, tok_raw) = if pool.is_sol_based() {
-        (base_raw.unwrap_or(0), quote_raw.unwrap_or(0))
-    } else {
-        (quote_raw.unwrap_or(0), base_raw.unwrap_or(0))
-    };
-    Ok((
-        super::lamports_to_sol(sol_raw),
-        tok_raw as f64 / 10f64.powi(token_decimals as i32),
-    ))
+    let (k, p, vq, _) = best.expect("called with at least one candidate");
+    (k, p, vq)
 }
 
 /// Constant-product quote: SOL in → tokens out, net of `fee_frac`.
@@ -470,6 +628,19 @@ mod orientation_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_canonical_pool_is_the_coins_pool() {
+        let rpc = Rpc::new("https://api.mainnet-beta.solana.com");
+        let mint: Pubkey = "5By9EQgNte1A5LHUZMHU6pbL1qavMArzFgYqXLjTpump".parse().unwrap();
+        let key = canonical_pool_pda(&mint);
+        let (data, _) = rpc.account(&key).await.unwrap().expect("canonical pool exists");
+        let pool = Pool::decode(&data).unwrap();
+        assert_eq!(pool.base_mint, mint);
+        assert_eq!(pool.quote_mint, NATIVE_MINT);
+        println!("canonical pool {key}");
+    }
 
     fn keys() -> SwapKeys {
         SwapKeys {

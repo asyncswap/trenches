@@ -334,6 +334,22 @@ struct PollTarget {
     sol_is_base: bool,
     /// Circulating supply, so the tape's market cap matches the Market panel's.
     total_supply: f64,
+    /// Set for a PUMP-quoted coin: the bridge pool whose vaults price PUMP in
+    /// SOL. Read in the same batch as the pool's own vaults.
+    bridge: Option<super::pumpswap::Bridge>,
+    /// Lamports per raw unit of the pool's non-coin side, as last known.
+    rate: f64,
+}
+
+impl PollTarget {
+    fn tape_params(&self, rate: f64) -> discover::AmmTapeParams {
+        discover::AmmTapeParams {
+            token_decimals: self.token_decimals,
+            sol_is_base: self.sol_is_base,
+            total_supply: self.total_supply,
+            rate,
+        }
+    }
 }
 
 /// Per-coin decode cache for the tape.
@@ -452,6 +468,10 @@ async fn poller(
     let ws_alive = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut ws_task: Option<(Pubkey, Arc<std::sync::atomic::AtomicBool>, tokio::task::JoinHandle<()>)> = None;
     let mut tick: u64 = 0;
+    // A bridged coin's PUMP price, as of the last round that could read it.
+    // Reset with the coin: another coin's rate means nothing here.
+    let mut live_rate: Option<f64> = None;
+    let mut rate_for: Option<Pubkey> = None;
     let unix_ms = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -462,6 +482,10 @@ async fn poller(
         let t0 = Instant::now();
         let tgt = *target.lock().unwrap();
         tape_cache.retarget(tgt.as_ref().map(|t| t.mint));
+        if rate_for != tgt.as_ref().map(|t| t.mint) {
+            rate_for = tgt.as_ref().map(|t| t.mint);
+            live_rate = None;
+        }
 
         // Retargeting kills the old subscription and starts the new one.
         let want = tgt.as_ref().map(|t| t.bonding_curve);
@@ -475,11 +499,7 @@ async fn poller(
                 let target = discover::TapeTarget {
                     account: t.bonding_curve,
                     mint: t.mint,
-                    amm: t.amm_vaults.map(|_| discover::AmmTapeParams {
-                        token_decimals: t.token_decimals,
-                        sol_is_base: t.sol_is_base,
-                        total_supply: t.total_supply,
-                    }),
+                    amm: t.amm_vaults.map(|_| t.tape_params(live_rate.unwrap_or(t.rate))),
                 };
                 let s = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let h = tokio::spawn(discover::watch_tape_ha(
@@ -524,8 +544,13 @@ async fn poller(
             Some(t) => match t.amm_vaults {
                 // AMM: reserves are the pool vaults' balances.
                 Some((base_ta, quote_ta)) => {
-                    // Three balances in ONE request instead of three.
-                    let want = [base_ta, quote_ta, t.ata];
+                    // Every balance in ONE request: the pool's vaults, ours,
+                    // and on a PUMP-quoted coin the PUMP/SOL vaults too.
+                    let mut want = vec![base_ta, quote_ta, t.ata];
+                    if let Some(b) = t.bridge {
+                        want.extend([b.sol_vault, b.asset_vault]);
+                    }
+                    let params = t.tape_params(live_rate.unwrap_or(t.rate));
                     let (bals, batch) = tokio::join!(rpc.token_balances(&want), async {
                         if poll_tape {
                             // Graduated: trades live on the pool, not the curve.
@@ -534,9 +559,7 @@ async fn poller(
                                 &t.bonding_curve,
                                 tape_cache.depth(),
                                 &trader,
-                                t.token_decimals,
-                                t.sol_is_base,
-                                t.total_supply,
+                                &params,
                                 &tape_cache.seen,
                             )
                             .await
@@ -551,16 +574,22 @@ async fn poller(
                     });
                     let bals = bals.unwrap_or_default();
                     let g = |i: usize| bals.get(i).copied().flatten().unwrap_or(0);
+                    if t.bridge.is_some() {
+                        let r = super::pumpswap::Bridge::rate(g(3), g(4));
+                        // A failed read keeps the last rate rather than
+                        // pricing the coin at nothing for a round.
+                        if r > 0.0 {
+                            live_rate = Some(r);
+                        }
+                    }
+                    let rate = live_rate.unwrap_or(t.rate);
                     // Vault 0 is the pool's base slot, vault 1 its quote slot —
                     // which of those holds SOL depends on the orientation.
-                    let (sol_raw, tok_raw) =
-                        if t.sol_is_base { (g(0), g(1)) } else { (g(1), g(0)) };
-                    let res = (
-                        lamports_to_sol(sol_raw),
-                        tok_raw as f64 / 10f64.powi(t.token_decimals as i32),
-                    );
+                    let res = engine::split_reserves(g(0), g(1), t.sol_is_base, t.token_decimals, rate);
                     tape_cache.absorb(batch);
-                    (None, Some(res), units_to_tokens(g(2)), tape_cache.rows.clone())
+                    // The coin's own decimals: a graduated coin need not be 6dp.
+                    let held = g(2) as f64 / 10f64.powi(t.token_decimals as i32);
+                    (None, Some(res), held, tape_cache.rows.clone())
                 }
                 // Bonding curve: one account carries price and reserves.
                 None => {
@@ -1077,7 +1106,7 @@ async fn swap_flow(term: &mut Term, bot: &mut SolBot) -> eyre::Result<()> {
     }
 
     bot.status = "swapping…".into();
-    let sig = jupiter::execute(rpc, &bot.signer, &q).await?;
+    let sig = jupiter::execute(rpc, &bot.signer, &q, bot.cu_price_micro).await?;
 
     // On the orders list, in the SOL column, because the SOL side is the part
     // of this trade the rest of the dashboard is denominated in. Pending, not
@@ -1761,6 +1790,7 @@ impl SolBot {
             if ok {
                 if let (Some(coin), Some(fills)) = (&self.coin, &self.fills_tx) {
                     let tgt = poll_target(coin, &self.signer.pubkey(), None);
+                    let (pooled, mkt_cap) = (coin.pooled_sol(), coin.market_cap_sol());
                     let rpc = self.rpc.clone();
                     let fills = fills.clone();
                     let sig2 = sig.clone();
@@ -1774,16 +1804,22 @@ impl SolBot {
                             if tx.is_null() {
                                 continue;
                             }
-                            let rows = if tgt.amm_vaults.is_some() {
-                                discover::amm_swaps_in_tx(
+                            let rows = if tgt.bridge.is_some() {
+                                // Routed through Jupiter, maybe not through
+                                // the pool at all: book it from the wallet.
+                                discover::wallet_swap_in_tx(
                                     &tx,
                                     &sig2,
-                                    &tgt.bonding_curve,
+                                    &tgt.mint,
                                     &trader,
                                     tgt.token_decimals,
-                                    tgt.sol_is_base,
-                                    tgt.total_supply,
+                                    pooled,
+                                    mkt_cap,
                                 )
+                                .into_iter()
+                                .collect()
+                            } else if tgt.amm_vaults.is_some() {
+                                discover::amm_swaps_in_tx(&tx, &sig2, &tgt.bonding_curve, &trader, &tgt.tape_params(tgt.rate))
                             } else {
                                 discover::curve_swaps_in_tx(&tx, &sig2, &tgt.mint, &trader)
                             };
@@ -1971,16 +2007,23 @@ fn poll_target(coin: &Coin, trader: &Pubkey, priority_level: Option<&'static str
             sol_is_base: false,
             priority_level,
             total_supply: coin.total_supply(),
+            bridge: None,
+            rate: 1.0,
         },
-        engine::Venue::Amm { keys, token_decimals, sol_is_base, total_supply, .. } => PollTarget {
+        engine::Venue::Amm { keys, token_decimals, sol_is_base, total_supply, bridge, rate, .. } => PollTarget {
             mint: coin.mint,
             bonding_curve: keys.pool,
-            ata: ata(trader, &keys.base_mint, &keys.base_token_program),
+            // The COIN's account. The base slot is the coin only on a
+            // coin-first pool; on an inverted one it is SOL (or PUMP), and
+            // the balance shown was that account's instead.
+            ata: ata(trader, &coin.mint, &coin.token_program()),
             amm_vaults: Some((keys.pool_base_ta, keys.pool_quote_ta)),
             token_decimals: *token_decimals,
             sol_is_base: *sol_is_base,
             priority_level,
             total_supply: *total_supply,
+            bridge: *bridge,
+            rate: *rate,
         },
     }
 }
@@ -2716,6 +2759,9 @@ pub fn ensure_launch_feed(rpc: &Rpc, ws_urls: &[String]) {
                 true // runs for the life of the session
             },
             move |msg| {
+                // This string is painted on the Find screen; nothing that
+                // quotes an endpoint may carry its key there.
+                let msg = crate::net::redact(&msg);
                 super::trace(&format!("feed: {msg}"));
                 if let Ok(mut f) = st2.lock() {
                     *f = msg;
@@ -3554,6 +3600,7 @@ pub async fn run(
                 Ok(c) => {
                     let tgt = poll_target(&c, &bot.trader(), bot.priority_auto.then(|| bot.priority_level.key()));
                     let graduated = c.graduated();
+                    let bridged = c.bridge().is_some();
                     bot.meta = p.meta;
                     // The artwork, in the background. It is decoration: it must
                     // never be a reason the numbers arrive later.
@@ -3589,7 +3636,10 @@ pub async fn run(
                     // Warm the risk cache in the background, as always.
                     let (rk, m2) = (bot.risk.clone(), p.mint.to_string());
                     tokio::spawn(async move { let _ = rk.report(&m2).await; });
-                    bot.note(if graduated {
+                    bot.note(if bridged {
+                        // Say it: these trades are built by Jupiter, not here.
+                        format!("Loaded {}, a PUMP pair. Priced in SOL through PUMP; trades route through Jupiter", p.mint)
+                    } else if graduated {
                         format!("Loaded {}, trading on the Pump AMM", p.mint)
                     } else {
                         format!("Loaded {}, trading on the bonding curve", p.mint)

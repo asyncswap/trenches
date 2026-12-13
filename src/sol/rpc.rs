@@ -100,8 +100,8 @@ impl Rpc {
         allow: impl Fn(&str) -> bool,
     ) -> eyre::Result<Value> {
         /// Host only — an API key must never reach a log line.
-        fn safe_host(url: &str) -> &str {
-            url.split('?').next().unwrap_or(url)
+        fn safe_host(url: &str) -> String {
+            crate::net::redact(url)
         }
 
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});

@@ -294,7 +294,7 @@ where
     let mut stop = false;
     loop {
         let url = &urls[attempt % urls.len()];
-        let safe = url.split('?').next().unwrap_or(url).to_string();
+        let safe = crate::net::redact(url);
         let r = watch_launches(
             rpc,
             url,
@@ -314,10 +314,30 @@ where
         attempt += 1;
         // 1s, 2s, 4s … capped at 15s. Fast enough to recover from a blip,
         // slow enough not to hammer a provider that is rejecting us.
-        let backoff = std::time::Duration::from_secs((1u64 << (attempt.min(4))).min(15));
+        let mut backoff = std::time::Duration::from_secs((1u64 << (attempt.min(4))).min(15));
         match r {
             Ok(()) => on_status(format!("{safe} closed the feed; reconnecting in {}s", backoff.as_secs())),
-            Err(e) => on_status(format!("{safe} failed ({e}); retrying in {}s", backoff.as_secs())),
+            Err(e) => {
+                // A refused key won't fix itself in 15s, and the raw handshake
+                // error ("HTTP error: 402 Payment Required") doesn't say what
+                // to do. Name the cause, and knock less often while it stands.
+                let e = e.to_string();
+                let why = if e.contains("402") {
+                    Some("endpoint key expired")
+                } else if e.contains("401") || e.contains("403") {
+                    Some("endpoint key rejected")
+                } else {
+                    None
+                };
+                match why {
+                    Some(why) => {
+                        backoff = std::time::Duration::from_secs(60);
+                        let fix = if safe.contains("trenches.sh") { " — renew at trenches.sh/support" } else { "" };
+                        on_status(format!("{safe}: {why}{fix}; retrying in 60s"))
+                    }
+                    None => on_status(format!("{e}; retrying in {}s", backoff.as_secs())),
+                }
+            }
         }
         tokio::time::sleep(backoff).await;
     }
@@ -337,7 +357,7 @@ where
     use tokio_tungstenite::tungstenite::Message;
 
     // Redact the key before it can reach a log line or the UI.
-    let safe_url = ws_url.split('?').next().unwrap_or(ws_url).to_string();
+    let safe_url = crate::net::redact(ws_url);
     let ws_url = &normalize_ws_url(ws_url);
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
         .await
@@ -1362,17 +1382,12 @@ fn decode_amm_lp_event(data: &[u8]) -> Option<(SwapKind, AmmLpEvent)> {
 /// AMM pool — so reading the curve returned the same handful of launch-day
 /// trades forever while the coin traded live elsewhere. Signatures come from the
 /// pool account, which every swap must reference.
-#[allow(clippy::too_many_arguments)] // a swap needs every one of these; bundling them into a struct would only move the list
 pub async fn amm_tape(
     rpc: &Rpc,
     pool: &Pubkey,
     limit: u32,
     trader: &Pubkey,
-    token_decimals: u8,
-    sol_is_base: bool,
-    // Real circulating supply, for market cap. Listed coins are not all 1B:
-    // assuming so made the tape's cap read 100x low against the market panel.
-    total_supply: f64,
+    p: &AmmTapeParams,
     skip: &std::collections::HashSet<String>,
 ) -> TapeBatch {
     let sigs = match rpc.signatures_for(pool, limit).await {
@@ -1406,8 +1421,7 @@ pub async fn amm_tape(
     let mut out = Vec::new();
     // Same as the curve tape: batch position is same-slot execution order.
     for (rank, (sig, tx)) in fetched.into_iter().enumerate() {
-        let mut rows =
-            amm_swaps_in_tx(&tx, &sig, pool, trader, token_decimals, sol_is_base, total_supply);
+        let mut rows = amm_swaps_in_tx(&tx, &sig, pool, trader, p);
         for r in rows.iter_mut() {
             r.ord = Some(rank as u32);
         }
@@ -1424,10 +1438,12 @@ pub fn amm_swaps_in_tx(
     sig: &str,
     pool: &Pubkey,
     trader: &Pubkey,
-    token_decimals: u8,
-    sol_is_base: bool,
-    total_supply: f64,
+    p: &AmmTapeParams,
 ) -> Vec<SolSwap> {
+    let AmmTapeParams { token_decimals, sol_is_base, total_supply, rate } = *p;
+    // Raw units of the pool's non-coin side to SOL: lamports for a SOL pool,
+    // the bridge asset (PUMP) at its SOL price otherwise.
+    let to_sol = |raw: u64| raw as f64 * rate / 1e9;
     let amm_str = super::PUMP_AMM_PROGRAM.to_string();
     let scale = 10f64.powi(token_decimals as i32);
     let mut out = Vec::new();
@@ -1505,11 +1521,11 @@ pub fn amm_swaps_in_tx(
                 (kind, quote_raw, base_raw, quote_res, base_res)
             };
             let base = tok_res as f64 / scale;
-            let quote = super::lamports_to_sol(sol_res);
+            let quote = to_sol(sol_res);
             let price = if base > 0.0 { quote / base } else { 0.0 };
             out.push(SolSwap {
                 kind,
-                sol: super::lamports_to_sol(sol_raw),
+                sol: to_sol(sol_raw),
                 tokens: tok_raw as f64 / scale,
                 // On the AMM the pool's quote balance IS the exit liquidity.
                 pooled_sol: quote,
@@ -1529,6 +1545,98 @@ pub fn amm_swaps_in_tx(
     out
 }
 
+/// Your own trade in `tx`, read from what it did to YOUR balances rather than
+/// from a pool's event.
+///
+/// A routed trade (a PUMP-quoted coin, bought through Jupiter) may not touch
+/// the coin's PumpSwap pool at all — the router is free to fill it on Meteora
+/// — so there is no pool event to decode, and the fill would never book. The
+/// wallet's own balances are the truth whichever way it went:
+///
+///   - coin: the net change in the trader's token accounts for `mint`;
+///   - SOL: the net change in the trader's lamports, less the network fee and
+///     less the rent parked in any token account the trade opened for them
+///     (an ATA on a first buy). That rent is not the price of the coin, and
+///     it comes back when the account is closed.
+///
+/// `pooled_sol` and `mkt_cap_sol` describe the market at the time, which the
+/// wallet cannot say; the caller passes the coin's current figures.
+pub fn wallet_swap_in_tx(
+    tx: &serde_json::Value,
+    sig: &str,
+    mint: &Pubkey,
+    trader: &Pubkey,
+    token_decimals: u8,
+    pooled_sol: f64,
+    mkt_cap_sol: f64,
+) -> Option<SolSwap> {
+    let meta = tx.get("meta")?;
+    if !meta.get("err").map(|e| e.is_null()).unwrap_or(true) {
+        return None; // a reverted trade moved nothing but the fee
+    }
+    let keys = all_account_keys(tx);
+    let me = trader.to_string();
+    let idx = keys.iter().position(|k| *k == me)?;
+    let lamports = |field: &str, i: usize| -> Option<i128> {
+        meta.get(field)?.as_array()?.get(i)?.as_u64().map(i128::from)
+    };
+    let fee = meta.get("fee").and_then(|f| f.as_u64()).unwrap_or(0) as i128;
+    // Only the fee payer pays the fee.
+    let fee = if idx == 0 { fee } else { 0 };
+
+    // The trader's token accounts, by account index, with raw amounts.
+    let mine = |field: &str| -> Vec<(usize, String, i128)> {
+        meta.get(field)
+            .and_then(|b| b.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|e| e.get("owner").and_then(|o| o.as_str()) == Some(me.as_str()))
+                    .filter_map(|e| {
+                        Some((
+                            e.get("accountIndex")?.as_u64()? as usize,
+                            e.get("mint")?.as_str()?.to_string(),
+                            e.get("uiTokenAmount")?.get("amount")?.as_str()?.parse::<i128>().ok()?,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (pre, post) = (mine("preTokenBalances"), mine("postTokenBalances"));
+    let m = mint.to_string();
+    let sum = |v: &[(usize, String, i128)]| v.iter().filter(|(_, k, _)| *k == m).map(|(_, _, a)| a).sum::<i128>();
+    let coin_delta = sum(&post) - sum(&pre);
+    if coin_delta == 0 {
+        return None;
+    }
+    // Rent parked in token accounts this transaction opened and left open.
+    let opened_rent: i128 = post
+        .iter()
+        .filter(|(i, _, _)| !pre.iter().any(|(j, _, _)| j == i))
+        .filter_map(|(i, _, _)| Some(lamports("postBalances", *i)? - lamports("preBalances", *i)?))
+        .filter(|r| *r > 0)
+        .sum();
+    let sol_delta = lamports("postBalances", idx)? - lamports("preBalances", idx)? + fee + opened_rent;
+    let kind = if coin_delta > 0 { SwapKind::Buy } else { SwapKind::Sell };
+    Some(SolSwap {
+        kind,
+        sol: sol_delta.unsigned_abs() as f64 / 1e9,
+        tokens: coin_delta.unsigned_abs() as f64 / 10f64.powi(token_decimals as i32),
+        pooled_sol,
+        mkt_cap_sol,
+        mine: true,
+        user: *trader,
+        signature: sig.to_string(),
+        // One trade per routed transaction. Index 0 also makes it the SAME
+        // row as the pool's own event when the route did go through the pool,
+        // so the tape's (signature, index) identity keeps just one of them.
+        event_idx: 0,
+        block_time: tx.get("blockTime").and_then(|b| b.as_i64()),
+        slot: tx.get("slot").and_then(|s| s.as_u64()).unwrap_or(0),
+        ord: None,
+    })
+}
+
 /// What the live tape watches, and how to decode what it hears.
 pub struct TapeTarget {
     /// The account trades mention: the bonding curve PDA, or the AMM pool.
@@ -1542,7 +1650,12 @@ pub struct TapeTarget {
 pub struct AmmTapeParams {
     pub token_decimals: u8,
     pub sol_is_base: bool,
+    /// Real circulating supply, for market cap. Listed coins are not all 1B:
+    /// assuming so made the tape's cap read 100x low against the market panel.
     pub total_supply: f64,
+    /// Lamports per raw unit of the pool's non-coin side — 1 for SOL, the
+    /// bridge asset's price for a PUMP-quoted pool.
+    pub rate: f64,
 }
 
 fn unix_ms() -> u64 {
@@ -1585,7 +1698,7 @@ pub async fn watch_tape_ha(
             }
             attempt += 1;
             let backoff = std::time::Duration::from_secs((1u64 << (attempt.min(4))).min(15));
-            let safe = url.split('?').next().unwrap_or(url);
+            let safe = crate::net::redact(url);
             match r {
                 Ok(()) => crate::trace(&format!("tape ws: {safe} closed; retrying in {}s", backoff.as_secs())),
                 Err(e) => crate::trace(&format!("tape ws: {safe} failed ({e}); retrying in {}s", backoff.as_secs())),
@@ -1610,7 +1723,7 @@ async fn watch_tape_once(
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let safe_url = ws_url.split('?').next().unwrap_or(ws_url).to_string();
+    let safe_url = crate::net::redact(ws_url);
     let ws_url = &normalize_ws_url(ws_url);
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
         .await
@@ -1680,9 +1793,7 @@ async fn watch_tape_once(
                 Some(tx) => {
                     tries.remove(&sig);
                     let decoded = match t.amm {
-                        Some(p) => amm_swaps_in_tx(
-                            &tx, &sig, &t.account, trader, p.token_decimals, p.sol_is_base, p.total_supply,
-                        ),
+                        Some(p) => amm_swaps_in_tx(&tx, &sig, &t.account, trader, &p),
                         None => curve_swaps_in_tx(&tx, &sig, &t.mint, trader),
                     };
                     if rows.send((t.mint, sig, decoded)).is_err() {
@@ -2013,7 +2124,7 @@ mod live_ws_probe {
 
         for url in cands {
             let normalised = super::normalize_ws_url(&url);
-            let safe = normalised.split('?').next().unwrap_or("").to_string();
+            let safe = crate::net::redact(&normalised);
             match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 tokio_tungstenite::connect_async(normalised.as_str()),
@@ -2409,7 +2520,7 @@ mod live_amm_tape_tests {
             .expect("graduated coin should have a pool");
         println!("pool {pool_key}");
 
-        let trades = amm_tape(&rpc, &pool_key, 12, &Pubkey::new_unique(), 6, false, 1e9, &std::collections::HashSet::new())
+        let trades = amm_tape(&rpc, &pool_key, 12, &Pubkey::new_unique(), &AmmTapeParams { token_decimals: 6, sol_is_base: false, total_supply: 1e9, rate: 1.0 }, &std::collections::HashSet::new())
             .await
             .rows;
         println!("decoded {} trades", trades.len());
@@ -2572,8 +2683,8 @@ mod live_direction_truth {
         for sig in &sigs {
             let Ok(tx) = rpc.transaction(sig).await else { continue };
             let rows = {
-                let mut skip = std::collections::HashSet::new();
-                let b = amm_tape(&rpc, &pool, 8, &Pubkey::new_unique(), 6, sol_is_base, 1e9, &mut skip).await;
+                let skip: std::collections::HashSet<String> = Default::default();
+                let b = amm_tape(&rpc, &pool, 8, &Pubkey::new_unique(), &AmmTapeParams { token_decimals: 6, sol_is_base, total_supply: 1e9, rate: 1.0 }, &skip).await;
                 b.rows.into_iter().filter(|r| &r.signature == sig).collect::<Vec<_>>()
             };
             // Net change in the coin, per owner, straight from the ledger.

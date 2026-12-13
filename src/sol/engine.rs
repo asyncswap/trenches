@@ -67,12 +67,22 @@ pub enum Venue {
         total_supply: f64,
         /// True when SOL occupies the pool's base slot. Flips which instruction
         /// means "buy": on such a pool, paying SOL is a `sell` (base in).
+        /// On a bridged pool, true when the bridge asset is the base.
         sol_is_base: bool,
         /// BOOST: the pool's virtual quote reserves, raw quote base units.
         /// Zero on a plain pool. Pricing uses effective = real + virtual; a
         /// sell's PAYOUT stays capped at the real vault (the program refuses
         /// past it with 6063), so quotes cap there too.
         virtual_quote_raw: i128,
+        /// Set when the pool is quoted in another token (PUMP) rather than
+        /// SOL. `sol_res` then holds that side's SOL VALUE, at `rate`, so all
+        /// the pricing above works unchanged; trades route through Jupiter,
+        /// because a buy is two hops and the second hop's input is unknown
+        /// until the first one lands.
+        bridge: Option<pumpswap::Bridge>,
+        /// Lamports per raw unit of the pool's non-coin side: 1 for SOL, the
+        /// bridge asset's SOL price otherwise.
+        rate: f64,
     },
 }
 
@@ -134,7 +144,16 @@ impl Coin {
     pub fn venue_long(&self) -> &'static str {
         match self.venue {
             Venue::Curve { .. } => "bonding curve",
+            Venue::Amm { bridge: Some(_), .. } => "Pump AMM, PUMP pair",
             Venue::Amm { .. } => "Pump AMM",
+        }
+    }
+
+    /// The quote token's SOL pool, when this coin is not paired against SOL.
+    pub fn bridge(&self) -> Option<pumpswap::Bridge> {
+        match &self.venue {
+            Venue::Amm { bridge, .. } => *bridge,
+            Venue::Curve { .. } => None,
         }
     }
 
@@ -201,9 +220,12 @@ impl Coin {
         }
     }
 
+    /// The COIN's token program. On the AMM that is whichever side is not
+    /// SOL (or the bridge asset) — the base slot only on a coin-first pool.
     pub fn token_program(&self) -> Pubkey {
         match &self.venue {
             Venue::Curve { keys, .. } => keys.token_program,
+            Venue::Amm { keys, sol_is_base: true, .. } => keys.quote_token_program,
             Venue::Amm { keys, .. } => keys.base_token_program,
         }
     }
@@ -212,7 +234,7 @@ impl Coin {
     /// virtual quote, mapped onto the (SOL, coin) meaning by orientation.
     /// Zero virtual — every plain pool — returns the vaults untouched.
     fn amm_effective(&self) -> Option<(f64, f64)> {
-        let Venue::Amm { sol_res, token_res, sol_is_base, virtual_quote_raw, token_decimals, .. } =
+        let Venue::Amm { sol_res, token_res, sol_is_base, virtual_quote_raw, token_decimals, rate, .. } =
             &self.venue
         else {
             return None;
@@ -223,7 +245,7 @@ impl Coin {
         if *sol_is_base {
             Some((*sol_res, token_res + vq / 10f64.powi(*token_decimals as i32)))
         } else {
-            Some((sol_res + vq / 1e9, *token_res))
+            Some((sol_res + vq * rate / 1e9, *token_res))
         }
     }
 
@@ -282,18 +304,10 @@ pub async fn refresh_venue(rpc: &Rpc, coin: &mut Coin) -> eyre::Result<()> {
                 .ok_or_else(|| eyre::eyre!("bonding curve vanished"))?;
             *curve = BondingCurve::decode(&data)?;
         }
-        Venue::Amm { keys, sol_res, token_res, token_decimals, sol_is_base, virtual_quote_raw, .. } => {
-            let (b, q) = tokio::join!(
-                rpc.token_balance(&keys.pool_base_ta),
-                rpc.token_balance(&keys.pool_quote_ta),
-            );
-            let (sol_raw, tok_raw) = if *sol_is_base {
-                (b.unwrap_or(0), q.unwrap_or(0))
-            } else {
-                (q.unwrap_or(0), b.unwrap_or(0))
-            };
-            *sol_res = super::lamports_to_sol(sol_raw);
-            *token_res = tok_raw as f64 / 10f64.powi(*token_decimals as i32);
+        Venue::Amm { keys, sol_res, token_res, token_decimals, sol_is_base, virtual_quote_raw, bridge, rate, .. } => {
+            let r = amm_reserves(rpc, keys, *sol_is_base, *token_decimals, bridge.as_ref()).await?;
+            (*sol_res, *token_res) = (r.sol, r.tokens);
+            *rate = r.rate.unwrap_or(1.0);
             // BOOST drains as it burns: re-read the pool account so the
             // virtual side of the price tracks. Plain pools (zero) skip the
             // extra read forever.
@@ -346,7 +360,8 @@ pub async fn load_coin(rpc: &Rpc, mint: &Pubkey) -> eyre::Result<Coin> {
     }
 
     // Graduated (or never on a curve) -> PumpSwap AMM.
-    let (pool_key, pool, virtual_quote_raw) = pumpswap::find_pool(rpc, mint).await?;
+    let pumpswap::Market { key: pool_key, pool, virtual_quote: virtual_quote_raw, bridge } =
+        pumpswap::find_market(rpc, mint).await?;
     let cfg_pda = pumpswap::global_config_pda();
     let (base_prog, quote_prog, cfg) = tokio::join!(
         rpc.mint_owner(&pool.base_mint),
@@ -369,24 +384,78 @@ pub async fn load_coin(rpc: &Rpc, mint: &Pubkey) -> eyre::Result<Coin> {
         buyback_recipient: pumpswap::GlobalConfigHead::buyback_recipient(&cfg_data),
     };
     // Decimals and supply come from the mint, never assumed.
-    let coin_mint = pool.coin_mint().unwrap_or(*mint);
-    let (supply_raw, token_decimals, _) = rpc.mint_info(&coin_mint).await?;
+    let (supply_raw, token_decimals, _) = rpc.mint_info(mint).await?;
     let total_supply = supply_raw as f64 / 10f64.powi(token_decimals as i32);
-    let sol_is_base = pool.is_sol_based();
-    let (sol_res, token_res) = pumpswap::reserves(rpc, &pool, token_decimals).await?;
+    // "SOL side" means the side the coin is priced in: SOL, or the bridge asset.
+    let priced_in = bridge.map(|b| b.asset).unwrap_or(super::NATIVE_MINT);
+    let sol_is_base = pool.base_mint == priced_in;
+    // Errors on a bridged pool whose rate cannot be read: better to say so
+    // than to open a coin priced at nothing.
+    let r = amm_reserves(rpc, &keys, sol_is_base, token_decimals, bridge.as_ref()).await?;
+    let rate = r.rate.unwrap_or(1.0);
     Ok(Coin {
         mint: *mint,
         venue: Venue::Amm {
             keys,
-            sol_res,
-            token_res,
+            sol_res: r.sol,
+            token_res: r.tokens,
             fee_frac: cfg.fee_frac(),
             token_decimals,
             total_supply,
             sol_is_base,
             virtual_quote_raw,
+            bridge,
+            rate,
         },
     })
+}
+
+/// An AMM pool's reserves by meaning: SOL (or its SOL value, for a bridged
+/// pool) and coin, plus the bridge rate when there is one.
+pub struct AmmReserves {
+    pub sol: f64,
+    pub tokens: f64,
+    /// Lamports per raw unit of the bridge asset; `None` when not bridged or
+    /// when the bridge vaults could not be read.
+    pub rate: Option<f64>,
+}
+
+/// Every vault a price needs, in ONE request: the pool's two, and the bridge
+/// pool's two when the coin is quoted in something other than SOL.
+async fn amm_reserves(
+    rpc: &Rpc,
+    keys: &pumpswap::SwapKeys,
+    sol_is_base: bool,
+    token_decimals: u8,
+    bridge: Option<&pumpswap::Bridge>,
+) -> eyre::Result<AmmReserves> {
+    let mut want = vec![keys.pool_base_ta, keys.pool_quote_ta];
+    if let Some(b) = bridge {
+        want.extend([b.sol_vault, b.asset_vault]);
+    }
+    let bals = rpc.token_balances(&want).await?;
+    let g = |i: usize| bals.get(i).copied().flatten().unwrap_or(0);
+    let rate = bridge.and_then(|_| {
+        let r = pumpswap::Bridge::rate(g(2), g(3));
+        (r > 0.0).then_some(r)
+    });
+    let (sol, tokens) = split_reserves(g(0), g(1), sol_is_base, token_decimals, rate.unwrap_or(1.0));
+    // A bridged pool whose rate could not be read has no SOL value to give;
+    // zero here would publish a price of nothing, so the caller keeps its last.
+    if bridge.is_some() && rate.is_none() {
+        eyre::bail!("bridge pool vaults could not be read");
+    }
+    Ok(AmmReserves { sol, tokens, rate })
+}
+
+/// Raw vault balances to `(SOL, coin)` by meaning. `rate` is lamports per raw
+/// unit of the pool's non-coin side: 1 for SOL, the bridge rate otherwise.
+///
+/// Shared by the load, the refresh and the poller so the three cannot
+/// disagree about which vault is which or what a raw unit is worth.
+pub fn split_reserves(base_raw: u64, quote_raw: u64, sol_is_base: bool, token_decimals: u8, rate: f64) -> (f64, f64) {
+    let (side_raw, tok_raw) = if sol_is_base { (base_raw, quote_raw) } else { (quote_raw, base_raw) };
+    (side_raw as f64 * rate / 1e9, tok_raw as f64 / 10f64.powi(token_decimals as i32))
 }
 
 /// Our token balance for a coin, in whole tokens.
@@ -447,6 +516,19 @@ pub async fn buy(
     let expected_tokens = coin.tokens_out(sol_in);
     if expected_tokens <= 0.0 {
         eyre::bail!("no liquidity: {sol_in} SOL would return nothing");
+    }
+    if coin.bridge().is_some() {
+        let expected_raw = (expected_tokens * 10f64.powi(coin.token_decimals() as i32)) as u64;
+        return routed(
+            rpc,
+            signer,
+            (&super::NATIVE_MINT, &coin.mint),
+            sol_to_lamports(sol_in),
+            expected_raw,
+            slippage_pct,
+            cu_price_micro,
+        )
+        .await;
     }
     // Floor sits BELOW the fee-free quote, by slippage + fee headroom.
     let min_tokens_out =
@@ -557,6 +639,18 @@ pub async fn sell(
     // Quote the size we are ACTUALLY selling, so the floor matches the trade.
     let expected_sol = coin.sol_out(units as f64 / 10f64.powi(dec as i32));
     let min_sol_output = trade::with_slippage(sol_to_lamports(expected_sol), slippage_pct.max(1.0), false);
+    if coin.bridge().is_some() {
+        return routed(
+            rpc,
+            signer,
+            (&coin.mint, &super::NATIVE_MINT),
+            units,
+            sol_to_lamports(expected_sol),
+            slippage_pct,
+            cu_price_micro,
+        )
+        .await;
+    }
 
     let ixs = match &coin.venue {
         Venue::Curve { keys, fee_recipient, buyback_recipient, .. } => {
@@ -569,6 +663,48 @@ pub async fn sell(
         }
     };
     tx::send(rpc, signer, ixs, tx::CU_LIMIT_AMM, cu_price_micro).await
+}
+
+/// A trade on a bridged coin (one paired against PUMP, not SOL), routed by
+/// Jupiter.
+///
+/// Built natively it is two PumpSwap swaps, SOL → PUMP → coin, and the second
+/// one needs its exact input before the first has landed — so either PUMP dust
+/// is left behind or the floor is guessed. A router settles both hops in one
+/// instruction, with ONE on-chain minimum output over the whole path.
+///
+/// That minimum is the part to distrust: it comes from a remote service, and
+/// it is exactly what gets signed. So it is held to this app's own pool math,
+/// with the same allowance `clamp_sim_floor` gives a simulation. A route that
+/// guarantees less than that is not a fee disagreement, and is refused.
+async fn routed(
+    rpc: &Rpc,
+    signer: &Keypair,
+    (input, output): (&Pubkey, &Pubkey),
+    amount: u64,
+    expected_out: u64,
+    slippage_pct: f64,
+    cu_price_micro: u64,
+) -> eyre::Result<String> {
+    let slip = slippage_pct.max(1.0);
+    let bps = (slip * 100.0).round().min(10_000.0) as u32;
+    let q = super::jupiter::quote(&input.to_string(), &output.to_string(), amount, bps).await?;
+    if q.in_amount != amount {
+        eyre::bail!("Jupiter quoted {} in, not the {amount} asked for", q.in_amount);
+    }
+    check_route_floor(expected_out, q.min_out, slip)?;
+    super::jupiter::execute(rpc, signer, &q, cu_price_micro).await
+}
+
+/// Refuse a route whose guaranteed output sits further under the pool's own
+/// quote than slippage plus `MAX_SIM_HAIRCUT_PCT` can explain.
+fn check_route_floor(expected_out: u64, min_out: u64, slippage_pct: f64) -> eyre::Result<()> {
+    let least = trade::with_slippage(expected_out, slippage_pct + MAX_SIM_HAIRCUT_PCT, false);
+    if min_out < least {
+        let short = 100.0 * (1.0 - min_out as f64 / expected_out.max(1) as f64);
+        eyre::bail!("Jupiter's route guarantees {short:.0}% under the pool price, so it was not signed");
+    }
+    Ok(())
 }
 
 /// Wait for a submitted trade to land.
@@ -758,8 +894,66 @@ mod tests {
                 total_supply: 1_000_000_000.0,
                 sol_is_base,
                 virtual_quote_raw: 0,
+                bridge: None,
+                rate: 1.0,
             },
         }
+    }
+
+    /// A PUMP-quoted pool is priced as a SOL pool holding the SOL VALUE of
+    /// its PUMP. Read raw, the PUMP vault was taken for lamports: a pool with
+    /// 6-decimal PUMP read as SOL mispriced the coin by the exchange rate
+    /// times a thousand.
+    #[test]
+    fn a_pump_quoted_pool_is_priced_at_the_bridge_rate() {
+        // PUMP/SOL pool: 1 SOL against 250,000 PUMP (6dp) — 4,000 lamports
+        // per whole PUMP, i.e. 0.004 lamports per raw unit.
+        let rate = pumpswap::Bridge::rate(1_000_000_000, 250_000_000_000);
+        assert!((rate - 0.004).abs() < 1e-15, "rate {rate}");
+        // Coin pool: 1,000,000 coins (6dp) against 5,000,000 PUMP (6dp).
+        let (sol, tokens) = split_reserves(1_000_000_000_000, 5_000_000_000_000, false, 6, rate);
+        // 5M PUMP at 0.004 SOL each is 20 SOL of quote-side value.
+        assert!((sol - 20.0).abs() < 1e-9, "sol side {sol}");
+        assert!((tokens - 1_000_000.0).abs() < 1e-9);
+        // The same pool with the sides swapped reads the same by meaning.
+        let (sol2, tokens2) = split_reserves(5_000_000_000_000, 1_000_000_000_000, true, 6, rate);
+        assert_eq!((sol, tokens), (sol2, tokens2));
+        // A SOL pool is the rate-1 case, unchanged.
+        assert_eq!(split_reserves(0, 2_000_000_000, false, 6, 1.0).0, 2.0);
+        // An empty bridge vault is no rate at all, not an infinite one.
+        assert_eq!(pumpswap::Bridge::rate(1, 0), 0.0);
+    }
+
+    /// The coin's token program is the COIN side's — on an inverted pool that
+    /// is the quote slot. Reading the base slot there named WSOL's program,
+    /// so a Token-2022 coin's balance was looked up in an account that does
+    /// not exist.
+    #[test]
+    fn the_token_program_is_the_coin_sides() {
+        let mut inverted = amm_coin_oriented(1.0, 1.0, true);
+        if let Venue::Amm { keys, .. } = &mut inverted.venue {
+            keys.quote_token_program = super::super::TOKEN_2022_PROGRAM;
+        }
+        assert_eq!(inverted.token_program(), super::super::TOKEN_2022_PROGRAM);
+        let mut normal = amm_coin_oriented(1.0, 1.0, false);
+        if let Venue::Amm { keys, .. } = &mut normal.venue {
+            keys.base_token_program = super::super::TOKEN_2022_PROGRAM;
+        }
+        assert_eq!(normal.token_program(), super::super::TOKEN_2022_PROGRAM);
+    }
+
+    /// A route's minimum comes from Jupiter and is exactly what gets signed.
+    #[test]
+    fn a_route_is_held_to_the_pool_price() {
+        // Honest: the router's floor is the pool quote less the slippage.
+        assert!(check_route_floor(1_000_000, 950_000, 5.0).is_ok());
+        // A better route than the pool is always fine.
+        assert!(check_route_floor(1_000_000, 1_200_000, 5.0).is_ok());
+        // Within the simulation allowance past the slippage: fee disagreement.
+        assert!(check_route_floor(1_000_000, 750_000, 5.0).is_ok());
+        // Past it: a route that guarantees almost nothing is refused.
+        assert!(check_route_floor(1_000_000, 100_000, 5.0).is_err());
+        assert!(check_route_floor(1_000_000, 0, 5.0).is_err());
     }
 
     /// BOOST pools price on real + virtual, but pay out of the real vault.
@@ -1040,6 +1234,45 @@ mod live_amm_tests {
     ///   MINT=<base58> cargo test --features solana live_named_mint -- --ignored --nocapture
     /// Defaults to ansem, the graduated coin whose 301-byte pool the old
     /// `dataSize: 261` filter hid.
+    #[tokio::test]
+    #[ignore]
+    async fn live_pump_quoted_coin_prices_like_the_router() {
+        // A coin launched against PUMP: its only PumpSwap pool has no SOL
+        // side. Override with MINT for another one.
+        let rpc = Rpc::new_pool(vec!["https://api.mainnet-beta.solana.com".into()]);
+        let mint: Pubkey = std::env::var("MINT")
+            .unwrap_or_else(|_| "Hg5Ja55T5wESq4vyFoiVCMeHXtGyVA69X2UHq8hgpump".into())
+            .parse()
+            .expect("valid mint");
+        let coin = load_coin(&rpc, &mint).await.expect("a PUMP-quoted coin should resolve");
+        let b = coin.bridge().expect("this coin should be bridged");
+        println!("  venue  : {}", coin.venue_long());
+        println!("  bridge : {} via vaults {} / {}", b.asset, b.sol_vault, b.asset_vault);
+        println!("  price  : {:.12} SOL   pooled {:.3} SOL   mcap {:.1} SOL", coin.price_sol(), coin.pooled_sol(), coin.market_cap_sol());
+        let sol_in = 0.01;
+        let ours = coin.tokens_out(sol_in) * 10f64.powi(coin.token_decimals() as i32);
+        let q = super::super::jupiter::quote(
+            &super::super::NATIVE_MINT.to_string(),
+            &mint.to_string(),
+            sol_to_lamports(sol_in),
+            500,
+        )
+        .await
+        .expect("Jupiter should route it");
+        let gap = 100.0 * (q.out_amount as f64 / ours - 1.0);
+        println!("  {sol_in} SOL buys: ours {ours:.0} raw, Jupiter {} raw ({gap:+.2}%), floor {}", q.out_amount, q.min_out);
+        assert!(gap.abs() < 25.0, "bridged pricing is {gap:+.1}% off the router — the rate is wrong");
+        check_route_floor(ours as u64, q.min_out, 5.0).expect("an honest route passes the floor check");
+
+        // And a SOL-paired graduated coin still resolves exactly as before:
+        // no bridge, rate 1, trades built natively.
+        let sol_coin: Pubkey = "9cRCn9rGT8V2imeM2BaKs13yhMEais3ruM3rPvTGpump".parse().unwrap();
+        let c = load_coin(&rpc, &sol_coin).await.expect("a SOL-paired coin should resolve");
+        assert!(c.bridge().is_none(), "a SOL pool must not be bridged");
+        assert!(matches!(c.venue, Venue::Amm { rate, .. } if rate == 1.0) || !c.on_amm());
+        println!("  SOL-paired control: {} at {:.12} SOL", c.venue_long(), c.price_sol());
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_named_mint_resolves() {

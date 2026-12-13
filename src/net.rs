@@ -305,6 +305,8 @@ mod tests {
             ("https://rpc.example.com/?api-key=SHHH", "SHHH"),
             ("https://mainnet.helius-rpc.com/?key=SHHH", "SHHH"),
             ("https://user:SHHH@rpc.example.com/v1", "SHHH"),
+            // A hosted websocket: key first in the path, chain after it.
+            ("wss://rpc.trenches.sh/trk_SHHH/solana-ws failed", "trk_SHHH"),
         ] {
             let r = redact(raw);
             assert!(!r.contains(secret), "{raw} leaked through as {r}");

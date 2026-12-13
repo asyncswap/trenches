@@ -2927,6 +2927,7 @@ async fn app(
         virt: (0.0, 0.0),
         eth: 0.0,
         token_bal: 0.0,
+        quote_bal: 0.0,
         ready: false,
         spot: 0.0,
         one_sided: false,
