@@ -1572,7 +1572,7 @@ fn routes_for(pools: &[SelPool], token: alloy::primitives::Address) -> Vec<engin
     pools
         .iter()
         .filter(|p| p.token == token && p.quote.is_eth())
-        .map(|p| engine::Route { kind: p.kind, token: p.token, fee: p.fee, label: fee_label(p.fee) })
+        .map(|p| engine::Route { kind: p.kind, token: p.token, fee: p.fee, label: fee_label(p.fee), quote: p.quote })
         .collect()
 }
 
