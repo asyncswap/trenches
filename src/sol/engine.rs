@@ -19,7 +19,7 @@ use super::rpc::Rpc;
 use super::pumpswap;
 use super::trade::{self, CurveKeys, GlobalHead};
 use super::tx;
-use super::{ata, bonding_curve_pda, global_pda, sol_to_lamports, tokens_to_units};
+use super::{ata, bonding_curve_pda, global_pda, sol_to_lamports};
 
 /// How long to wait for a trade to land before reporting it as unknown.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -218,6 +218,24 @@ impl Coin {
             Venue::Curve { .. } => super::TOKEN_DECIMALS,
             Venue::Amm { token_decimals, .. } => *token_decimals as u32,
         }
+    }
+
+    /// Whole tokens to this coin's raw units, at its own decimals.
+    ///
+    /// The `super::tokens_to_units` helper is fixed at 6dp, which is only
+    /// right on the curve: an AMM coin can carry 9, and sizing it at 6 puts
+    /// every amount 1000x off.
+    pub fn tokens_to_raw(&self, tokens: f64) -> u64 {
+        if tokens <= 0.0 {
+            0
+        } else {
+            (tokens * 10f64.powi(self.token_decimals() as i32)) as u64
+        }
+    }
+
+    /// Raw units to whole tokens, at this coin's own decimals.
+    pub fn raw_to_tokens(&self, raw: u64) -> f64 {
+        raw as f64 / 10f64.powi(self.token_decimals() as i32)
     }
 
     /// The COIN's token program. On the AMM that is whichever side is not
@@ -461,7 +479,7 @@ pub fn split_reserves(base_raw: u64, quote_raw: u64, sol_is_base: bool, token_de
 /// Our token balance for a coin, in whole tokens.
 pub async fn token_balance(rpc: &Rpc, coin: &Coin, owner: &Pubkey) -> eyre::Result<f64> {
     let account = ata(owner, &coin.mint, &coin.token_program());
-    Ok(super::units_to_tokens(rpc.token_balance(&account).await?))
+    Ok(coin.raw_to_tokens(rpc.token_balance(&account).await?))
 }
 
 /// How far below the formula's floor a simulation may pull protection, in
@@ -491,6 +509,17 @@ const MAX_SIM_HAIRCUT_PCT: f64 = 25.0;
 fn clamp_sim_floor(quote_floor: u64, sim_floor: u64) -> u64 {
     let limit = trade::with_slippage(quote_floor, MAX_SIM_HAIRCUT_PCT, false);
     sim_floor.clamp(limit.min(quote_floor), quote_floor)
+}
+
+/// The formula's token floor for a buy, in the coin's raw units: the fee-free
+/// quote less slippage and fee headroom. It is also the ceiling the AMM
+/// simulation is clamped to, so it must be in the coin's own decimals.
+fn quote_floor(coin: &Coin, expected_tokens: f64, slippage_pct: f64) -> u64 {
+    trade::with_slippage(
+        coin.tokens_to_raw(expected_tokens),
+        slippage_pct.max(1.0),
+        false,
+    )
 }
 
 /// Buy `sol_in` SOL worth of the coin, via `buy_exact_sol_in`.
@@ -531,8 +560,7 @@ pub async fn buy(
         .await;
     }
     // Floor sits BELOW the fee-free quote, by slippage + fee headroom.
-    let min_tokens_out =
-        trade::with_slippage(tokens_to_units(expected_tokens), slippage_pct.max(1.0), false);
+    let min_tokens_out = quote_floor(coin, expected_tokens, slippage_pct);
     let user = signer.pubkey();
 
     let ixs = match &coin.venue {
@@ -898,6 +926,70 @@ mod tests {
                 rate: 1.0,
             },
         }
+    }
+
+    /// An AMM coin carrying `decimals` of its own, as read from its mint.
+    fn amm_coin_with_decimals(decimals: u8) -> Coin {
+        let mut c = amm_coin(1_000_000_000.0, 100.0);
+        if let Venue::Amm { token_decimals, .. } = &mut c.venue {
+            *token_decimals = decimals;
+        }
+        c
+    }
+
+    /// Raw units follow the coin's own decimals: 6 on the curve, whatever the
+    /// mint says on the AMM. The old 6dp helper made a 9dp coin 1000x off.
+    #[test]
+    fn raw_units_follow_the_coins_own_decimals() {
+        let curve = graduated_coin();
+        assert_eq!(curve.tokens_to_raw(1.5), 1_500_000);
+        assert_eq!(curve.raw_to_tokens(1_500_000), 1.5);
+
+        let six = amm_coin_with_decimals(6);
+        assert_eq!(six.tokens_to_raw(1.5), 1_500_000);
+        assert_eq!(six.raw_to_tokens(1_500_000), 1.5);
+
+        let nine = amm_coin_with_decimals(9);
+        assert_eq!(nine.tokens_to_raw(1.5), 1_500_000_000);
+        assert_eq!(nine.raw_to_tokens(1_500_000_000), 1.5);
+
+        // Nothing to size, nothing signed.
+        assert_eq!(nine.tokens_to_raw(0.0), 0);
+        assert_eq!(nine.tokens_to_raw(-1.0), 0);
+    }
+
+    /// The buy floor is in the coin's raw units. On a 9dp coin it used to be
+    /// computed at 6dp, 1000x too small: a floor of a few thousandths of the
+    /// quote, which is no slippage protection at all.
+    #[test]
+    fn the_buy_floor_is_sized_at_the_coins_decimals() {
+        let expected = 1_234.5;
+        let floor6 = quote_floor(&amm_coin_with_decimals(6), expected, 2.0);
+        let floor9 = quote_floor(&amm_coin_with_decimals(9), expected, 2.0);
+        assert_eq!(floor6, trade::with_slippage(1_234_500_000, 2.0, false));
+        assert_eq!(floor9, trade::with_slippage(1_234_500_000_000, 2.0, false));
+        // The 9dp floor protects the same fraction of the quote as the 6dp one.
+        assert!((floor9 as f64 / 1e9 - floor6 as f64 / 1e6).abs() < 1e-3);
+        // The curve stays at 6dp, as it always was.
+        assert_eq!(quote_floor(&graduated_coin(), expected, 2.0), floor6);
+    }
+
+    /// The AMM simulation is clamped to the formula floor. With the floor at
+    /// 6dp, an honest simulated floor on a 9dp coin was dragged down to the
+    /// broken value; at the coin's decimals it is kept.
+    #[test]
+    fn an_honest_simulation_on_a_9dp_coin_is_not_dragged_down() {
+        let coin = amm_coin_with_decimals(9);
+        let expected = 10_000.0;
+        let quote = quote_floor(&coin, expected, 1.0);
+        // What the program would pay after fees, a few percent under the quote.
+        let sim_out = coin.tokens_to_raw(expected * 0.97);
+        let sim_floor = trade::with_slippage(sim_out, 1.0, false);
+        assert_eq!(clamp_sim_floor(quote, sim_floor), sim_floor);
+        // At the old 6dp sizing the same simulation collapsed to that floor.
+        let old_quote = trade::with_slippage(super::super::tokens_to_units(expected), 1.0, false);
+        assert!(clamp_sim_floor(old_quote, sim_floor) <= old_quote);
+        assert!(old_quote < sim_floor / 900);
     }
 
     /// A PUMP-quoted pool is priced as a SOL pool holding the SOL VALUE of
