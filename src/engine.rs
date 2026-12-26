@@ -327,6 +327,25 @@ impl PoolKind {
             PoolKind::V3 { .. } | PoolKind::SushiV3 { .. } | PoolKind::Flap { .. } | PoolKind::PancakeV3 { .. }
         )
     }
+    /// Whether `build_swap` can trade this pool in `quote`.
+    ///
+    /// Three of the arms there only know how to spend and receive ETH. Handed a
+    /// USDG-quoted pool they do not fail, they address a DIFFERENT pool — the
+    /// ETH one with the same token and fee — with amounts and a floor worked
+    /// out in USDG.
+    pub fn settles_in(&self, quote: &Quote) -> bool {
+        let eth = |a: Address| a.is_zero() || a == weth() || a == fleth();
+        match self {
+            PoolKind::V4 { .. } | PoolKind::V3 { .. } | PoolKind::FlaunchV4 { .. } => quote.is_eth(),
+            PoolKind::PonsCurve { quote: q, .. }
+            | PoolKind::PonsV2Pool { quote: q, .. }
+            | PoolKind::SushiV3 { quote: q, .. }
+            | PoolKind::Flap { quote: q, .. }
+            | PoolKind::PancakeV3 { quote: q, .. } => {
+                if quote.is_eth() { eth(*q) } else { *q == quote.addr() }
+            }
+        }
+    }
     /// The contract that allowance must name. Uniswap v3 settles through
     /// SwapRouter02; Sushi settles through RedSnwapper, which is both the entry
     /// point and the spender. Approving the RouteProcessor instead — the
@@ -402,6 +421,11 @@ impl Quote {
     pub fn is_eth(&self) -> bool {
         matches!(self, Quote::Eth)
     }
+    /// Whether two pools are priced in the same asset, so that amounts quoted
+    /// by one mean anything to the other.
+    pub fn same_asset(&self, other: &Quote) -> bool {
+        self.addr() == other.addr()
+    }
 }
 
 /// Pool the bot trades.
@@ -457,14 +481,17 @@ impl PoolCfg {
 }
 
 /// A candidate venue for trading the tracked token. Both buys and sells are
-/// simulated across every ETH-quoted route so the best fee tier / depth / hook
-/// outcome wins (most tokens per ETH buying, most ETH per token selling).
+/// simulated across every route priced in the SAME asset, so the best fee tier /
+/// depth / hook outcome wins (most tokens per ETH buying, most ETH selling).
 #[derive(Clone)]
 pub struct Route {
     pub kind: PoolKind,
     pub token: Address,
     pub fee: u32,
     pub label: String,
+    /// What this venue is priced in. Every amount quoted by it, and every floor
+    /// derived from that, is in this asset's units and no other's.
+    pub quote: Quote,
 }
 
 pub struct Bot {
@@ -2233,8 +2260,23 @@ fn order_fields(o: &Order) -> Vec<String> {
         ur(&self.pool.kind) || self.routes.iter().any(|r| ur(&r.kind))
     }
 
+    /// Say no to a pool this app can read but not trade, before anything is
+    /// converted or approved for it. See `PoolKind::settles_in`.
+    fn refuse_unsettleable(&mut self) -> bool {
+        if self.pool.kind.settles_in(&self.pool.quote) {
+            return false;
+        }
+        self.skips += 1;
+        self.note(format!(
+            "Trading a {} pool priced in {} is not supported yet",
+            self.pool.kind.proto(),
+            self.pool.quote_sym
+        ));
+        true
+    }
+
     /// Best-execution router: simulate `amount` (ETH for a buy, tokens for a
-    /// sell) on EVERY candidate ETH-quoted venue and return the one with the
+    /// sell) on EVERY candidate venue priced like the active pool and return the one with the
     /// greatest output, excluding any that would revert. This is what captures
     /// fee-tier differences AND hook take — a hooked pool that skims more (or
     /// reverts) simply loses the comparison. Falls back to the current pool if
@@ -2248,8 +2290,16 @@ fn order_fields(o: &Order) -> Vec<String> {
             token: self.pool.token,
             fee: self.pool.fee,
             label: format!("{:.2}%", self.pool.fee as f64 / 10_000.0),
+            quote: self.pool.quote,
         };
-        let cands: Vec<Route> = if self.routes.is_empty() { vec![active.clone()] } else { self.routes.clone() };
+        // Only venues priced in what this pool is priced in. The route list is
+        // the token's ETH venues, and `amount` on a USDG pool is dollars: sent
+        // to an ETH route it would be spent as that many ETH.
+        let mut cands: Vec<Route> =
+            self.routes.iter().filter(|r| r.quote.same_asset(&self.pool.quote)).cloned().collect();
+        if cands.is_empty() {
+            cands.push(active.clone());
+        }
         // For sells, cap the wei amount to the EXACT on-chain balance. The f64
         // round-trip of the human amount can land a few wei ABOVE the true
         // balance, which makes the router's transferFrom revert with STF. All
@@ -2267,49 +2317,9 @@ fn order_fields(o: &Order) -> Vec<String> {
         let mut best: Option<(Route, f64)> = None;
         for r in cands {
             let venue = format!("{} {}", r.kind.proto(), r.label);
-            let pref = PoolRef {
-                kind: r.kind,
-                token: r.token,
-                quote: Quote::Eth,
-                token_decimals: self.pool.token_decimals,
-                // Route probes quote through the router in the traded asset
-                // already; there is no pool amount here to bridge.
-                cross_rate: 1.0,
-            };
-            // A curve is not a constant-product pool from the quote's point of
-            // view: buys are taxed off the input (fee + creator + snipe) and
-            // priced against the PHANTOM-inclusive reserves, and a launch that
-            // has raised nothing still has a price. `curve_quote` follows the
-            // protocol's own quoting maths; the generic path below would
-            // overstate a taxed buy by orders of magnitude and the send's
-            // min-out would revert every time.
-            let out = if let PoolKind::PonsCurve { curve, .. } = r.kind {
-                match curve_quote(provider, curve, buying, amount, self.trader, 18, self.pool.token_decimals).await {
-                    Some(o) => o,
-                    None => { self.logline(&format!("route {venue}: curve read failed")); continue; }
-                }
-            } else if let PoolKind::Flap { portal, quote, .. } = r.kind {
-                // The Portal's own quoter — fee, tax, buy quota and, after
-                // graduation, the pool it migrated to, all priced in.
-                let qd = self.pool.quote.decimals();
-                match flap_quote(provider, portal, r.token, quote, buying, amount, self.trader, qd, self.pool.token_decimals).await {
-                    Some(o) => o,
-                    None => { self.logline(&format!("route {venue}: portal quote failed")); continue; }
-                }
-            } else {
-                // The light read: slot0 + liquidity, which is all the quote below
-                // uses. The full read here re-fetched balance, gas price and total
-                // supply PER ROUTE — three identical answers per candidate, spent
-                // from the same rate budget the trade itself is about to need.
-                let m = match read_price_only(provider, pref, self.trader).await {
-                    Ok(m) => m,
-                    Err(e) => { self.logline(&format!("route {venue}: read failed {}", short_err(&e.to_string()))); continue; }
-                };
-                if m.r0 <= 0.0 || m.r1 <= 0.0 {
-                    self.logline(&format!("route {venue}: no liquidity"));
-                    continue;
-                }
-                v4::quote_out(m.r0, m.r1, amount, buying, r.fee)
+            let out = match route_quote(provider, &r, self.pool.token_decimals, self.trader, amount, buying).await {
+                Ok(o) => o,
+                Err(why) => { self.logline(&format!("route {venue}: {why}")); continue; }
             };
             if out <= 0.0 {
                 self.logline(&format!("route {venue}: zero quote"));
@@ -2320,14 +2330,9 @@ fn order_fields(o: &Order) -> Vec<String> {
             // we rank by the quoted output. Real slippage protection is applied
             // at the actual send, not here, so a slightly-off estimate can't
             // falsely reject a working venue.
-            // Input side is ETH on a buy, the tracked token on a sell — so the
-            // scaling has to follow the direction, not assume 18 decimals.
-            let wei_in = if buying {
-                Wei::rounded(amount)
-            } else {
-                Wei::of_token(amount, self.pool.token_decimals)
-            }
-            .min(sell_cap);
+            let (wei_in, wei_min) =
+                trade_units(buying, amount, out * self.slip_floor(), r.quote, self.pool.token_decimals);
+            let wei_in = wei_in.min(sell_cap);
             let (to, data, value) = build_swap(r.kind, r.token, r.fee, buying, wei_in, Wei::ZERO, self.trader);
             let tx = TransactionRequest::default().with_to(to).with_input(data).with_value(value).with_from(self.trader);
             if let Err(e) = provider.call(&tx).await {
@@ -2341,8 +2346,8 @@ fn order_fields(o: &Order) -> Vec<String> {
             // afternoon and several wrong answers.
             self.logline(&format!(
                 "route {venue}: out {out:.8}  in_wei={} min_wei={}",
-                Wei::rounded(amount).raw(),
-                Wei::of_token(out * self.slip_floor(), self.pool.token_decimals).raw()
+                wei_in.raw(),
+                wei_min.raw()
             ));
             if best.as_ref().is_none_or(|(_, b)| out > *b) {
                 best = Some((r, out));
@@ -2355,7 +2360,8 @@ fn order_fields(o: &Order) -> Vec<String> {
         if best.is_none() {
             self.logline("route: none verified — falling back to active pool");
             let out = if let PoolKind::PonsCurve { curve, .. } = active.kind {
-                curve_quote(provider, curve, buying, amount, self.trader, 18, self.pool.token_decimals)
+                let qd = self.pool.quote.decimals();
+                curve_quote(provider, curve, buying, amount, self.trader, qd, self.pool.token_decimals)
                     .await
                     .unwrap_or(0.0)
             } else if let PoolKind::Flap { portal, quote, .. } = active.kind {
@@ -2582,6 +2588,9 @@ fn order_fields(o: &Order) -> Vec<String> {
                 ),
                 (false, _) => format!("{} has no pool yet", self.pool.sym),
             });
+            return Ok(());
+        }
+        if self.refuse_unsettleable() {
             return Ok(());
         }
         // Dedup guard: never stack a trade while one is already in flight for the
@@ -2827,24 +2836,11 @@ fn order_fields(o: &Order) -> Vec<String> {
         // Floor sits below the quote by the configured tolerance. Clamped to a
         // 1% minimum so "0" can never mean "no protection".
         let min_out = expected * self.slip_floor();
-        // amount_in / min_out are HUMAN units — scale to base units using EACH
-        // side's real decimals. A buy spends ETH (18) for token; a sell spends
-        // token for ETH, so the two swap over. Without the scaling a sub-1.0
-        // amount truncates to 0 → SwapAmountCannotBeZero (0xbe8b8507); with the
-        // WRONG scaling a 6-dec token is off by 10^12.
-        // Cap sells to the exact on-chain balance (f64 rounding → STF otherwise).
+        // amount_in / min_out are HUMAN units; `trade_units` scales each side by
+        // its own decimals, and the quote side by the WINNING route's asset.
         let td = self.pool.token_decimals;
-        // `Wei::rounded` is 1e18, and it was used for the quote side of both a
-        // buy (amount in) and a sell (minimum out) regardless of what the pool
-        // is priced in. For USDG — 6 decimals — that is the 10^12 error this
-        // comment warns about, sitting in the code the comment is attached to.
-        // `Quote::Eth` reports 18, so an ETH-quoted pool is unchanged.
-        let qd = self.pool.quote.decimals();
-        let (wei_in, wei_min) = if buying {
-            (Wei::of_token(amount_in, qd), Wei::of_token(min_out, td))
-        } else {
-            (Wei::of_token(amount_in, td), Wei::of_token(min_out, qd))
-        };
+        let (wei_in, wei_min) = trade_units(buying, amount_in, min_out, route.quote, td);
+        // Cap sells to the exact on-chain balance (f64 rounding → STF otherwise).
         let wei_in = wei_in.min(sell_cap);
 
         // Build calldata for the WINNING venue (not necessarily the active pool).
@@ -2893,7 +2889,7 @@ fn order_fields(o: &Order) -> Vec<String> {
             "{} ~{:.6} {} @ {:.6} [{} {}] liq_eth={:.6}",
             side_str(side),
             if buying { amount_in } else { expected },
-            native_sym(),
+            self.pool.quote_sym,
             self.price(),
             route.kind.proto(),
             route.label,
@@ -3210,6 +3206,7 @@ fn order_fields(o: &Order) -> Vec<String> {
                                 "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
                             );
                             let (mut weth_out, mut tok_in) = (U256::ZERO, U256::ZERO);
+                            let mut flap_out: Option<U256> = None;
                             for lg in rc.inner.logs() {
                                 let tp = lg.topics();
                                 // A Flap sell pays native straight from the
@@ -3225,7 +3222,7 @@ fn order_fields(o: &Order) -> Vec<String> {
                                         if d.len() >= 5 * 32
                                             && Address::from_word(B256::from_slice(&d[32..64])) == self.pool.token
                                         {
-                                            weth_out = U256::from_be_slice(&d[4 * 32..5 * 32]);
+                                            flap_out = Some(U256::from_be_slice(&d[4 * 32..5 * 32]));
                                         }
                                         continue;
                                     }
@@ -3249,7 +3246,10 @@ fn order_fields(o: &Order) -> Vec<String> {
                             }
                             let mut fill_eth = p.eth_amt;
                             let mut fill_tok = p.tok_amt;
-                            if side == Side::Sell && weth_out > U256::ZERO {
+                            if let (Side::Sell, Some(q)) = (side, flap_out.filter(|q| !q.is_zero())) {
+                                // In the launch's quote asset, not always ETH.
+                                fill_eth = units_to_f64(q, self.pool.quote.decimals());
+                            } else if side == Side::Sell && weth_out > U256::ZERO {
                                 fill_eth = wei_to_f64(weth_out); // real ETH received
                             } else if side == Side::Buy && tok_in > U256::ZERO {
                                 // The token side is NOT 18-dec by assumption: a
@@ -3328,7 +3328,7 @@ fn order_fields(o: &Order) -> Vec<String> {
                         }
                         // For sells, surface the ACTUAL ETH received (numeraire) — the key number.
                         match recv_eth {
-                            Some(eth) => self.logline(&format!("CONFIRMED {}  received {:.6} {}  tx {}", p.label, eth, native_sym(), p.hash)),
+                            Some(eth) => self.logline(&format!("CONFIRMED {}  received {:.6} {}  tx {}", p.label, eth, self.pool.quote_sym, p.hash)),
                             None => self.logline(&format!("CONFIRMED {}  tx {}", p.label, p.hash)),
                         }
                     } else {
@@ -3940,6 +3940,9 @@ fn order_fields(o: &Order) -> Vec<String> {
     /// impact / profit caps (you want OUT); wide slippage; pre-flight still
     /// protects against reverts.
     pub async fn sell_all<P: Provider>(&mut self, provider: &P) -> eyre::Result<()> {
+        if self.refuse_unsettleable() {
+            return Ok(());
+        }
         // Dedup guard: don't fire a sell-all while a trade is already pending.
         if self.guard_dup && self.pending.iter().any(|p| p.side.is_some()) {
             self.skips += 1;
@@ -4005,9 +4008,9 @@ fn order_fields(o: &Order) -> Vec<String> {
         // A full dump moves price more than a sized trade, so it gets extra
         // room on top of the configured tolerance — but still derived from it.
         let min_out = expected * self.slip_floor_dump();
-        // Selling the tracked token for ETH: token side uses its real decimals.
-        let wei_in = Wei::of_token(amount_in, self.pool.token_decimals).min(sell_cap); // exact balance, no STF
-        let wei_min = Wei::rounded(min_out);
+        let (wei_in, wei_min) =
+            trade_units(false, amount_in, min_out, route.quote, self.pool.token_decimals);
+        let wei_in = wei_in.min(sell_cap); // exact balance, no STF
         let (to, data, _value) = build_swap(route.kind, route.token, route.fee, false, wei_in, wei_min, self.trader);
         // Sell + unwrapWETH9 → generous gas cap so the WETH withdraw never OOGs.
         // A Flaunch dump crosses two hooked pools, so it gets more headroom.
@@ -4021,7 +4024,7 @@ fn order_fields(o: &Order) -> Vec<String> {
         let dump_gas = Self::gas_for(provider, &probe, dump_gas).await;
         let tx = TransactionRequest::default().with_to(to).with_input(data).with_gas_limit(dump_gas).with_from(self.trader);
         // Report the sell in ETH numeraire (expected proceeds), not token units.
-        let label = format!("SELL ALL for {:.6} {} @ {:.6} [{} {}] liq_eth={:.6}", expected, native_sym(), self.price(), route.kind.proto(), route.label, self.r0);
+        let label = format!("SELL ALL for {:.6} {} @ {:.6} [{} {}] liq_eth={:.6}", expected, self.pool.quote_sym, self.price(), route.kind.proto(), route.label, self.r0);
         if let Err(e) = provider.call(&tx).await {
             self.skips += 1;
             self.push_order(label, OrderStatus::Skipped, None);
@@ -5314,6 +5317,148 @@ mod quote_scaling_tests {
         assert_eq!(Wei::of_token(25.0, Quote::Eth.decimals()).raw(), Wei::rounded(25.0).raw());
     }
 
+    const SIX: Quote = Quote::Stable { token: Address::repeat_byte(0x11), decimals: 6 };
+    const EIGHTEEN: Quote = Quote::Stable { token: Address::repeat_byte(0x22), decimals: 18 };
+
+    /// Quote, floor and size agree on units, whatever the quote asset is.
+    ///
+    /// The quote was read as if every pool were priced in ETH while the floor
+    /// was scaled by the real asset, so a sell worth 49 USDG signed a minimum
+    /// of zero. The floor must be the tolerance below what the pool pays.
+    #[test]
+    fn a_sell_floor_is_the_tolerance_below_the_quote_in_every_asset() {
+        for (quote, unit) in [(Quote::Eth, 1e18), (EIGHTEEN, 1e18), (SIX, 1e6)] {
+            for td in [6u8, 9, 18] {
+                // 50,000 quote units against a billion tokens, selling 1M at 1%.
+                let out = v4::quote_out(50_000.0, 1e9, 1e6, false, 10_000);
+                assert!((49.0..50.0).contains(&out), "{out}");
+                let (sold, floor) = trade_units(false, 1e6, out * 0.97, quote, td);
+                // f64 cannot hold 10^24 exactly, so near enough, not equal.
+                assert!((sold.raw() as f64 / 10f64.powi(6 + td as i32) - 1.0).abs() < 1e-12);
+                assert!((floor.raw() as f64 / unit - out * 0.97).abs() < 1e-5, "floor {}", floor.raw());
+            }
+        }
+    }
+
+    /// A buy spends the quote asset and floors the token, the other way round.
+    #[test]
+    fn a_buy_spends_the_quote_in_its_own_decimals() {
+        let (spent, floor) = trade_units(true, 25.0, 1_000.0, SIX, 9);
+        assert_eq!((spent.raw(), floor.raw()), (25_000_000, 1_000_000_000_000));
+        let (spent, floor) = trade_units(true, 25.0, 1_000.0, EIGHTEEN, 6);
+        assert_eq!((spent.raw(), floor.raw()), (25_000_000_000_000_000_000, 1_000_000_000));
+    }
+
+    /// Calldata that can only trade ETH is never built for a USDG pool, where
+    /// it would name a different pool entirely.
+    #[test]
+    fn eth_only_venues_refuse_a_stable_quote() {
+        let pool_addr = Address::repeat_byte(0x33);
+        let usdg = SIX.addr();
+        for k in [
+            PoolKind::V4 { pool_id: B256::ZERO, tick_spacing: 60 },
+            PoolKind::V3 { pool_addr, weth_is_token0: true },
+            PoolKind::FlaunchV4 { pool_id: B256::ZERO, coin_is_0: false },
+        ] {
+            assert!(k.settles_in(&Quote::Eth) && !k.settles_in(&SIX), "{}", k.proto());
+        }
+        let both = |quote| {
+            [
+                PoolKind::PonsCurve { curve: pool_addr, quote },
+                PoolKind::PonsV2Pool { pool_id: B256::ZERO, coin_is_0: true, quote, tick_spacing: 60 },
+                PoolKind::SushiV3 { pool_addr, quote },
+                PoolKind::Flap { portal: pool_addr, quote, on_dex: false },
+                PoolKind::PancakeV3 { pool_addr, quote },
+            ]
+        };
+        for k in both(usdg) {
+            assert!(k.settles_in(&SIX) && !k.settles_in(&Quote::Eth) && !k.settles_in(&EIGHTEEN), "{}", k.proto());
+        }
+        for k in both(weth()).into_iter().chain(both(Address::ZERO)) {
+            assert!(k.settles_in(&Quote::Eth) && !k.settles_in(&SIX), "{}", k.proto());
+        }
+    }
+
+    /// The whole path on a real USDG pool: quote it, scale it, build the swap,
+    /// send it, and compare what arrived with the floor that was signed.
+    ///
+    /// Needs a throwaway fork, never a live endpoint — it moves balances:
+    ///   anvil --fork-url https://rpc.mainnet.chain.robinhood.com/rpc
+    ///   FORK_RPC=http://127.0.0.1:8545 cargo test --release fork_usdg -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn fork_usdg_pool_trades_both_ways_with_a_real_floor() {
+        use alloy::primitives::address;
+        use alloy::providers::ProviderBuilder;
+        let url = std::env::var("FORK_RPC").expect("FORK_RPC");
+        assert!(url.contains("127.0.0.1") || url.contains("localhost"), "a local fork only");
+        let p = ProviderBuilder::new().on_http(url.parse().unwrap()).boxed();
+
+        let usdg = address!("5fc5360D0400a0Fd4f2af552ADD042D716F1d168");
+        let token = address!("d6adce5eac5f40d29e2101436c38cf1cee8f4856");
+        let pool_addr = address!("5b6ef724a65ec58ce6da26a182287eda016d7e59");
+        let me = Address::repeat_byte(0x77);
+        let td = IERC20::new(token, &p).decimals().call().await.unwrap()._0;
+        let r = Route {
+            kind: PoolKind::SushiV3 { pool_addr, quote: usdg },
+            token,
+            fee: 10_000,
+            label: "1%".into(),
+            quote: Quote::Stable { token: usdg, decimals: 6 },
+        };
+        for who in [me, pool_addr] {
+            let _: serde_json::Value = p.raw_request("anvil_impersonateAccount".into(), (who,)).await.unwrap();
+            let _: serde_json::Value =
+                p.raw_request("anvil_setBalance".into(), (who, U256::from(10u128.pow(18)))).await.unwrap();
+        }
+        let send = |from: Address, to: Address, data: Bytes| {
+            let p = &p;
+            async move {
+                let tx = TransactionRequest::default()
+                    .with_from(from)
+                    .with_to(to)
+                    .with_input(data)
+                    .with_gas_limit(3_000_000);
+                p.send_transaction(tx).await.unwrap().get_receipt().await.unwrap().status()
+            }
+        };
+        let held = |t: Address| {
+            let p = &p;
+            async move { IERC20::new(t, p).balanceOf(me).call().await.unwrap()._0 }
+        };
+
+        for buying in [false, true] {
+            let (t_in, t_out, d_out) = if buying { (usdg, token, td) } else { (token, usdg, 6) };
+            // About $25 either way, sized by the pool's own price.
+            let amount = if buying {
+                25.0
+            } else {
+                route_quote(&p, &r, td, me, 25.0, true).await.unwrap()
+            };
+            let quoted = route_quote(&p, &r, td, me, amount, buying).await.unwrap();
+            let (wei_in, floor) = trade_units(buying, amount, quoted * 0.97, r.quote, td);
+            let give = IERC20::transferCall { to: me, value: U256::from(wei_in.raw()) }.abi_encode();
+            assert!(send(pool_addr, t_in, give.into()).await, "fund");
+            let ok = IERC20::approveCall { spender: sushi_red_snwapper(), value: U256::from(wei_in.raw()) };
+            assert!(send(me, t_in, ok.abi_encode().into()).await, "approve");
+
+            // A floor just above the quote is refused, so the floor is in the
+            // right units and the router enforces it.
+            let (_, high) = trade_units(buying, amount, quoted * 1.05, r.quote, td);
+            let (to, data, value) = build_swap(r.kind, token, r.fee, buying, wei_in, high, me);
+            assert_eq!(value, U256::ZERO, "an ERC-20 quote sends no ETH");
+            let tx = TransactionRequest::default().with_from(me).with_to(to).with_input(data);
+            assert!(p.call(&tx).await.is_err(), "a floor above the quote must revert");
+
+            let before = held(t_out).await;
+            let (to, data, _) = build_swap(r.kind, token, r.fee, buying, wei_in, floor, me);
+            assert!(send(me, to, data).await, "swap reverted");
+            let got = units_to_f64(held(t_out).await - before, d_out);
+            println!("buying {buying}: in {amount} quoted {quoted} floor {} got {got}", floor.raw());
+            assert!((got / quoted - 1.0).abs() < 0.02, "got {got}, quoted {quoted}");
+        }
+    }
+
     /// A pool priced in an ERC-20 is identified by its quote carrying an
     /// address — that is what decides which balance a buy spends.
     #[test]
@@ -5622,6 +5767,67 @@ impl Wei {
     }
     pub fn raw(self) -> u128 {
         self.0
+    }
+}
+
+/// A trade's `(amount in, minimum out)` in base units, from human amounts.
+///
+/// The one place this conversion happens. It was written out separately for the
+/// probe, the sized trade and the full sell, and they disagreed: a USDG sell
+/// was quoted at 18 decimals and floored at 6, which signed a minimum of zero.
+fn trade_units(buying: bool, amount_in: f64, min_out: f64, quote: Quote, token_decimals: u8) -> (Wei, Wei) {
+    let (d_in, d_out) =
+        if buying { (quote.decimals(), token_decimals) } else { (token_decimals, quote.decimals()) };
+    (Wei::of_token(amount_in, d_in), Wei::of_token(min_out, d_out))
+}
+
+/// What `amount` returns on one route, in human units: the quote asset spent
+/// on a buy or received on a sell. `Err` says why there is no answer.
+async fn route_quote<P: Provider>(
+    provider: &P,
+    r: &Route,
+    token_decimals: u8,
+    trader: Address,
+    amount: f64,
+    buying: bool,
+) -> Result<f64, String> {
+    let qd = r.quote.decimals();
+    match r.kind {
+        // A curve is not a constant-product pool from the quote's point of
+        // view: buys are taxed off the input (fee + creator + snipe) and
+        // priced against the PHANTOM-inclusive reserves, and a launch that
+        // has raised nothing still has a price. `curve_quote` follows the
+        // protocol's own quoting maths; the generic path below would
+        // overstate a taxed buy by orders of magnitude and the send's
+        // min-out would revert every time.
+        PoolKind::PonsCurve { curve, .. } => {
+            curve_quote(provider, curve, buying, amount, trader, qd, token_decimals)
+                .await
+                .ok_or_else(|| "curve read failed".into())
+        }
+        // The Portal's own quoter — fee, tax, buy quota and, after
+        // graduation, the pool it migrated to, all priced in.
+        PoolKind::Flap { portal, quote, .. } => {
+            flap_quote(provider, portal, r.token, quote, buying, amount, trader, qd, token_decimals)
+                .await
+                .ok_or_else(|| "portal quote failed".into())
+        }
+        // The light read: slot0 + liquidity, which is all the quote below
+        // uses. The full read here re-fetched balance, gas price and total
+        // supply PER ROUTE — three identical answers per candidate, spent
+        // from the same rate budget the trade itself is about to need.
+        _ => {
+            // Quoted in the traded asset already; nothing here to bridge.
+            let pref =
+                PoolRef { kind: r.kind, token: r.token, quote: r.quote, token_decimals, cross_rate: 1.0 };
+            let m = read_price_only(provider, pref, trader)
+                .await
+                .map_err(|e| format!("read failed {}", short_err(&e.to_string())))?;
+            if m.r0 <= 0.0 || m.r1 <= 0.0 {
+                return Err("no liquidity".into());
+            }
+            Ok(v4::quote_out(m.r0, m.r1, amount, buying, r.fee))
+        }
     }
 }
 
