@@ -82,11 +82,18 @@ pub fn mnemonic_address(phrase: &str, account: u32) -> eyre::Result<String> {
 // already uses (scrypt + AES-128-CTR + MAC): it encrypts arbitrary bytes, so a
 // 32-byte ed25519 secret fits, and one password protects both chains.
 
-/// Where Solana keystores live, alongside the EVM ones.
-fn keystore_dir() -> eyre::Result<std::path::PathBuf> {
-    // One directory for both chains — the picker lists them together, and a
-    // second location would only be somewhere else to lose a key.
-    crate::wallet::keystore_dir()
+/// Encrypt a secret into the shared keystore directory, returning its address.
+///
+/// One directory for both chains — the picker lists them together — and one
+/// set of checks on the way in: see `wallet::write_keystore`. The secret is
+/// wiped when this returns, on every path.
+fn store_secret(name: &str, secret: zeroize::Zeroizing<[u8; 32]>, password: &str) -> eyre::Result<String> {
+    crate::wallet::write_keystore(name, password, |dir, name| {
+        let mut rng = rand::rngs::OsRng; // OS entropy for the salt/IV
+        eth_keystore::encrypt_key(dir, &mut rng, &secret[..], password, Some(name))
+            .map_err(|e| eyre::eyre!("failed to write keystore '{name}': {e}"))?;
+        Ok(Keypair::new_from_array(*secret).pubkey().to_string())
+    })
 }
 
 /// Encrypt a mnemonic-derived Solana key into a password-protected keystore.
@@ -95,15 +102,7 @@ fn keystore_dir() -> eyre::Result<std::path::PathBuf> {
 /// This is how a Solana key stops depending on a plaintext mnemonic sitting in
 /// `deployments.json`.
 pub fn create_keystore(phrase: &str, account: u32, name: &str, password: &str) -> eyre::Result<String> {
-    let secret = derive_secret(phrase, account)?;
-    let address = Keypair::new_from_array(secret).pubkey().to_string();
-
-    let dir = keystore_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    let mut rng = rand::rngs::OsRng; // OS entropy for the salt/IV
-    eth_keystore::encrypt_key(&dir, &mut rng, secret, password, Some(name))
-        .map_err(|e| eyre::eyre!("failed to write keystore '{name}': {e}"))?;
-    Ok(address)
+    store_secret(name, zeroize::Zeroizing::new(derive_secret(phrase, account)?), password)
 }
 
 /// A pasted Solana private key, in any of the shapes people actually have one.
@@ -157,14 +156,7 @@ pub fn secret_from_text(text: &str) -> eyre::Result<[u8; 32]> {
 /// else here. Returns the address, so it can be checked against the wallet the
 /// key was supposed to be.
 pub fn import_private_key(name: &str, key: &str, password: &str) -> eyre::Result<String> {
-    let secret = secret_from_text(key)?;
-    let address = Keypair::new_from_array(secret).pubkey().to_string();
-    let dir = keystore_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    let mut rng = rand::rngs::OsRng;
-    eth_keystore::encrypt_key(&dir, &mut rng, secret, password, Some(name))
-        .map_err(|e| eyre::eyre!("failed to write keystore '{name}': {e}"))?;
-    Ok(address)
+    store_secret(name, zeroize::Zeroizing::new(secret_from_text(key)?), password)
 }
 
 /// Unlock a Solana keystore by password.
@@ -261,6 +253,17 @@ mod tests {
         assert!((32..=44).contains(&a0.len()), "not a plausible pubkey: {a0}");
         println!("m/44'/501'/0'/0' -> {a0}");
         println!("m/44'/501'/1'/0' -> {a1}");
+    }
+
+    /// Both Solana entry points go through the shared checks. Every case here is
+    /// refused before the real keystore directory is written to.
+    #[test]
+    fn solana_wallets_get_the_same_checks_as_evm_ones() {
+        let key = bs58::encode([7u8; 32]).into_string();
+        for (name, pass) in [("../evil", "pw"), ("a/b", "pw"), (".hidden", "pw"), ("  ", "pw"), ("ok", "")] {
+            assert!(import_private_key(name, &key, pass).is_err(), "import {name:?}");
+            assert!(create_keystore(TEST_PHRASE, 0, name, pass).is_err(), "create {name:?}");
+        }
     }
 
     /// Encrypt → decrypt must return the same signing key, and a wrong password

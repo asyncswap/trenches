@@ -751,7 +751,9 @@ sol! {
     #[sol(rpc)]
     interface ISwapRouter02 {
         function exactInputSingle(V3ExactInputSingleParams params) external payable returns (uint256 amountOut);
-        function multicall(bytes[] data) external payable returns (bytes[] results);
+        // The deadline form ONLY: the bare `multicall(bytes[])` leaves a signed swap
+        // valid for the life of its nonce, so it is not declared at all.
+        function multicall(uint256 deadline, bytes[] data) external payable returns (bytes[] results);
         function unwrapWETH9(uint256 amountMinimum, address recipient) external payable;
     }
 

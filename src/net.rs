@@ -13,34 +13,22 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The host and port a URL addresses, credentials dropped, host lowercased.
 ///
-/// Split out of `public_host` because the guard now needs the host as a name
-/// it can resolve, not only as a string it can pattern-match.
+/// Parsed by the SAME parser `reqwest` connects with. A second, hand-written
+/// reading of the authority is a second opinion, and an attacker writes URLs
+/// the two disagree about: in `https://127.0.0.1\@example.com/` a split on `@`
+/// finds example.com, while the URL standard ends the host at the backslash
+/// and connects to loopback.
 fn host_port(url: &str) -> Option<(String, u16)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    // An IPv6 literal wears brackets, and the colons inside them are not the
-    // port separator. The old one-line split treated them as one and reduced
-    // `[::1]` to an empty host — refused, but by accident, and it refused
-    // every public IPv6 literal the same way.
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
-        let (h, after) = inner.split_once(']')?;
-        (h, after.strip_prefix(':'))
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        }
-    };
+    // The standard forgives a missing authority by promoting the path to one.
+    if url.split_once("://")?.1.starts_with(['/', '\\']) {
+        return None;
+    }
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']');
     if host.is_empty() {
         return None;
     }
-    let port = match port {
-        Some(p) => p.parse().ok()?,
-        None if scheme.eq_ignore_ascii_case("http") => 80,
-        None => 443,
-    };
-    Some((host.to_ascii_lowercase(), port))
+    Some((host.to_ascii_lowercase(), u.port_or_known_default()?))
 }
 
 /// True when an address is one the wider internet could have answered with —
@@ -125,7 +113,10 @@ fn all_public(addrs: &[SocketAddr]) -> bool {
 /// survivors onto the client. The pinning is the half that closes rebinding:
 /// left to itself `reqwest` resolves the name again when it connects, and the
 /// second answer does not have to be the one that was approved.
-pub async fn guarded_client(url: &str, timeout: std::time::Duration) -> Option<reqwest::Client> {
+///
+/// It does not follow redirects, because only THIS host was checked. Fetch
+/// through [`guarded_get`], which checks each hop.
+async fn guarded_client(url: &str, timeout: std::time::Duration) -> Option<reqwest::Client> {
     if !public_host(url) {
         return None;
     }
@@ -133,7 +124,7 @@ pub async fn guarded_client(url: &str, timeout: std::time::Duration) -> Option<r
     // An IP literal was already judged, in full, by `public_host`. There is no
     // name here to resolve and nothing a resolver could change underneath us.
     if host.parse::<IpAddr>().is_ok() {
-        return reqwest::Client::builder().timeout(timeout).build().ok();
+        return unredirected(timeout).build().ok();
     }
     let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
         Ok(a) => a.collect(),
@@ -148,11 +139,80 @@ pub async fn guarded_client(url: &str, timeout: std::time::Duration) -> Option<r
         crate::trace(&format!("net: {host} resolves to an address this machine keeps to itself; refused"));
         return None;
     }
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .resolve_to_addrs(&host, &addrs)
-        .build()
-        .ok()
+    unredirected(timeout).resolve_to_addrs(&host, &addrs).build().ok()
+}
+
+/// `reqwest` follows ten redirects unless told not to, to wherever they point.
+fn unredirected(timeout: std::time::Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none())
+}
+
+/// How many redirects one fetch may follow. IPFS gateways need one or two.
+const MAX_REDIRECTS: usize = 4;
+
+/// GET a URL somebody else wrote, holding every hop to the same guard.
+///
+/// Redirects are followed, since IPFS gateways use them, but each target must
+/// be HTTPS and gets its own resolve, check and pin: a public host answering
+/// `302` to `http://169.254.169.254/` is refused like the address itself.
+/// `timeout` covers the whole chain, so hops cannot multiply it.
+pub async fn guarded_get(url: &str, timeout: std::time::Duration) -> Option<reqwest::Response> {
+    let end = tokio::time::Instant::now() + timeout;
+    let mut url = url.to_string();
+    if !url.starts_with("https://") {
+        return None;
+    }
+    for _ in 0..=MAX_REDIRECTS {
+        let left = end.saturating_duration_since(tokio::time::Instant::now());
+        let client = tokio::time::timeout(left, guarded_client(&url, left)).await.ok()??;
+        // Taken again: resolving spent some of it, and this one also bounds
+        // how long the caller may spend reading the body.
+        let left = end.saturating_duration_since(tokio::time::Instant::now());
+        let resp = match client.get(&url).timeout(left).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                crate::trace(&format!("net: {} did not answer: {}", redact(&url), redact(&e.to_string())));
+                return None;
+            }
+        };
+        if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Some(resp);
+        }
+        let Some(next) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|l| l.to_str().ok())
+            .and_then(|l| redirect_target(&url, l))
+        else {
+            crate::trace("net: redirected somewhere this app will not follow; refused");
+            return None;
+        };
+        url = next;
+    }
+    crate::trace("net: too many redirects; refused");
+    None
+}
+
+/// Where a `Location` leads, if it is somewhere a fetch may go. A name still
+/// has to pass `guarded_client` afterwards.
+fn redirect_target(from: &str, location: &str) -> Option<String> {
+    let next = reqwest::Url::parse(from).ok()?.join(location).ok()?;
+    (next.scheme() == "https" && public_host(next.as_str())).then(|| next.to_string())
+}
+
+/// A response body, or `None` once it passes `cap` bytes.
+///
+/// `content-length` is a claim; a hostile host can send past it forever.
+pub async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len() + chunk.len() > cap {
+            crate::trace(&format!("net: a response passed {cap} bytes; dropped"));
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 /// A metadata URI turned into a URL worth fetching, or `None`.
@@ -418,6 +478,83 @@ mod tests {
             "https://[::1]/x.json",
         ] {
             assert!(guarded_client(bad, t).await.is_none(), "{bad} should get no client");
+        }
+    }
+
+    /// The guard and the HTTP client must agree on what the host IS.
+    #[test]
+    fn a_url_the_client_reads_differently_is_judged_as_the_client_reads_it() {
+        for bad in [
+            r"https://127.0.0.1\@example.com/x.json",
+            "https://2130706433/x.json",
+            "https://0x7f.1/x.json",
+            "https://127.1/x.json",
+        ] {
+            assert!(!public_host(bad), "{bad} should be refused");
+        }
+    }
+
+    /// A public host does not get to forward the fetch somewhere private.
+    #[test]
+    fn a_redirect_is_held_to_the_same_rules_as_the_first_url() {
+        let from = "https://example.com/a/meta.json";
+        assert_eq!(redirect_target(from, "/b.json").as_deref(), Some("https://example.com/b.json"));
+        assert_eq!(redirect_target(from, "https://cdn.example.net/x").as_deref(), Some("https://cdn.example.net/x"));
+        for bad in [
+            "http://127.0.0.1:8899/",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/x",
+            "//10.0.0.5/x",
+            "http://example.com/x",
+            "file:///etc/passwd",
+        ] {
+            assert!(redirect_target(from, bad).is_none(), "{bad} should not be followed");
+        }
+    }
+
+    /// Serve one canned response on loopback and return its URL.
+    async fn serve_once(response: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0u8; 1024]).await;
+            let _ = s.write_all(response.as_bytes()).await;
+        });
+        url
+    }
+
+    /// Against a real socket: the client hands the 302 back, unfollowed.
+    #[tokio::test]
+    async fn the_client_itself_never_follows_a_redirect() {
+        let inner = serve_once("HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecret".into()).await;
+        let outer =
+            serve_once(format!("HTTP/1.1 302 Found\r\nlocation: {inner}\r\ncontent-length: 0\r\n\r\n")).await;
+        let c = unredirected(std::time::Duration::from_secs(5)).no_proxy().build().unwrap();
+        assert_eq!(c.get(&outer).send().await.unwrap().status().as_u16(), 302);
+    }
+
+    /// Honest redirects still work: github.com hands a raw file to another host.
+    /// Run: cargo test ssrf_live -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn ssrf_live_an_honest_redirect_is_followed() {
+        let url = "https://github.com/asyncswap/trenches/raw/dev/LICENSE";
+        let resp = guarded_get(url, std::time::Duration::from_secs(10)).await.expect("followed");
+        assert!(resp.status().is_success());
+        assert_ne!(resp.url().host_str(), Some("github.com"), "it did redirect");
+        assert!(!read_capped(resp, 1 << 20).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_dropped() {
+        let c = unredirected(std::time::Duration::from_secs(5)).no_proxy().build().unwrap();
+        for (cap, kept) in [(6, true), (5, false)] {
+            let url = serve_once("HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nabcdef".into()).await;
+            let resp = c.get(&url).send().await.unwrap();
+            assert_eq!(read_capped(resp, cap).await.is_some(), kept, "cap {cap}");
         }
     }
 
