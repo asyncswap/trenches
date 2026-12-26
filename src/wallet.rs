@@ -101,10 +101,11 @@ pub fn list_keystores() -> Vec<KeystoreEntry> {
 /// The key is generated here and encrypted before it touches the disk — it is
 /// never printed, logged, or passed to another process.
 pub fn create_keystore(name: &str, password: &str) -> eyre::Result<alloy::primitives::Address> {
-    let (dir, name) = prepare_slot(name, password)?;
-    let mut rng = rand::thread_rng();
-    let (signer, _) = LocalSigner::new_keystore(&dir, &mut rng, password, Some(&name))?;
-    Ok(signer.address())
+    write_keystore(name, password, |dir, name| {
+        let mut rng = rand::thread_rng();
+        let (signer, _) = LocalSigner::new_keystore(dir, &mut rng, password, Some(name))?;
+        Ok(signer.address())
+    })
 }
 
 /// Import an existing private key into an encrypted keystore.
@@ -165,17 +166,60 @@ fn store_signer(
     signer: PrivateKeySigner,
     password: &str,
 ) -> eyre::Result<alloy::primitives::Address> {
-    let (dir, name) = prepare_slot(name, password)?;
-    let mut rng = rand::thread_rng();
-    let key = signer.credential().to_bytes();
-    let addr = signer.address();
-    LocalSigner::encrypt_keystore(&dir, &mut rng, key, password, Some(&name))?;
-    Ok(addr)
+    write_keystore(name, password, |dir, name| {
+        let mut rng = rand::thread_rng();
+        let key = signer.credential().to_bytes();
+        LocalSigner::encrypt_keystore(dir, &mut rng, key, password, Some(name))?;
+        Ok(signer.address())
+    })
+}
+
+/// The one way a keystore reaches the disk, for BOTH chains.
+///
+/// Solana used to call the encryptor directly and got none of these checks: a
+/// name could climb out of the directory, or silently replace another wallet's
+/// key. `write` is handed the checked directory and name, and fills the file.
+pub(crate) fn write_keystore<T>(
+    name: &str,
+    password: &str,
+    write: impl FnOnce(&std::path::Path, &str) -> eyre::Result<T>,
+) -> eyre::Result<T> {
+    write_keystore_in(keystore_dir()?, name, password, write)
+}
+
+fn write_keystore_in<T>(
+    dir: std::path::PathBuf,
+    name: &str,
+    password: &str,
+    write: impl FnOnce(&std::path::Path, &str) -> eyre::Result<T>,
+) -> eyre::Result<T> {
+    let name = prepare_slot(&dir, name, password)?;
+    let path = dir.join(&name);
+    // Claim the name first. `create_new` refuses an existing file atomically,
+    // and the encryptors open with truncate, which keeps the mode set here —
+    // so the keystore is never readable by anyone else, even briefly.
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    open.open(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => eyre::eyre!("a wallet named '{name}' already exists"),
+        _ => eyre::eyre!("could not create keystore '{name}': {e}"),
+    })?;
+    let made = write(&dir, &name);
+    if made.is_err() {
+        // Ours, and holds no usable key: do not leave it squatting on the name.
+        let _ = std::fs::remove_file(&path);
+    }
+    made
 }
 
 /// Shared checks before writing a keystore: valid name, non-empty password, and
 /// nothing already there to destroy.
-fn prepare_slot(name: &str, password: &str) -> eyre::Result<(std::path::PathBuf, String)> {
+fn prepare_slot(dir: &std::path::Path, name: &str, password: &str) -> eyre::Result<String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         eyre::bail!("give the wallet a name");
@@ -188,13 +232,12 @@ fn prepare_slot(name: &str, password: &str) -> eyre::Result<(std::path::PathBuf,
     if password.is_empty() {
         eyre::bail!("a keystore needs a password");
     }
-    let dir = keystore_dir()?;
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
     if dir.join(&name).exists() {
         // Silently overwriting would destroy a key with no way back.
         eyre::bail!("a wallet named '{name}' already exists");
     }
-    Ok((dir, name))
+    Ok(name)
 }
 
 
@@ -203,18 +246,53 @@ fn prepare_slot(name: &str, password: &str) -> eyre::Result<(std::path::PathBuf,
 mod keystore_tests {
     use super::*;
 
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("trenches-ks-{tag}-{}", std::process::id()))
+    }
+
+    /// A second wallet under the same name must not cost the first its key,
+    /// and a failed write must not leave the name taken.
+    #[test]
+    fn a_keystore_is_private_and_never_overwritten() {
+        let dir = scratch("write");
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |text: &'static str| {
+            move |d: &std::path::Path, n: &str| {
+                // `File::create`, as the real encryptors do.
+                use std::io::Write;
+                std::fs::File::create(d.join(n))?.write_all(text.as_bytes())?;
+                Ok(())
+            }
+        };
+        let failed: eyre::Result<()> =
+            write_keystore_in(dir.clone(), "w", "pw", |_, _| Err(eyre::eyre!("nope")));
+        assert!(failed.is_err());
+        assert!(!dir.join("w").exists());
+
+        write_keystore_in(dir.clone(), "w", "pw", put("first")).unwrap();
+        assert!(write_keystore_in(dir.clone(), "w", "pw", put("second")).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("w")).unwrap(), "first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("w")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_name_cannot_escape_the_keystore_directory() {
         // The name becomes a filename, so a separator would write elsewhere on
         // disk — and a keystore written somewhere unexpected is a lost key.
         for bad in ["../evil", "a/b", ".hidden", "   "] {
-            assert!(prepare_slot(bad, "pw").is_err(), "{bad:?} should be rejected");
+            assert!(prepare_slot(&scratch("names"), bad, "pw").is_err(), "{bad:?} should be rejected");
         }
     }
 
     #[test]
     fn a_keystore_always_needs_a_password() {
-        assert!(prepare_slot("ok-name", "").is_err());
+        assert!(prepare_slot(&scratch("password"), "ok-name", "").is_err());
     }
 
     #[test]

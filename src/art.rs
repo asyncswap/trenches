@@ -125,16 +125,9 @@ async fn fetch_one(url: String) -> Option<std::sync::Arc<Vec<u8>>> {
     async {
         // Not a plain client: the URL came off a coin's metadata, so the host
         // has to be resolved and pinned before anything connects to it. See
-        // `net::guarded_client`.
-        let client =
-            crate::net::guarded_client(&url, std::time::Duration::from_millis(4_000)).await?;
-        let mut resp = match client.get(&url).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                crate::trace(&format!("art: {url} did not answer: {}", crate::net::redact(&e.to_string())));
-                return None;
-            }
-        };
+        // `net::guarded_get`.
+        let mut resp =
+            crate::net::guarded_get(&url, std::time::Duration::from_millis(4_000)).await?;
         if !resp.status().is_success() {
             crate::trace(&format!("art: {url} returned {}", resp.status()));
             return None;
@@ -307,14 +300,15 @@ pub async fn fetch_json(uri: &str, timeout_ms: u64) -> Option<serde_json::Value>
 
 async fn one_json(url: String, timeout_ms: u64) -> Option<serde_json::Value> {
     // Same guard as the art path: this URL is on-chain, attacker-written, and
-    // the host is only judged once it has been resolved and pinned.
-    let client =
-        crate::net::guarded_client(&url, std::time::Duration::from_millis(timeout_ms)).await?;
-    let resp = client.get(&url).send().await.ok()?;
+    // every host on the way is resolved, judged and pinned.
+    let resp =
+        crate::net::guarded_get(&url, std::time::Duration::from_millis(timeout_ms)).await?;
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<serde_json::Value>().await.ok()
+    // Same ceiling as the artwork: some coins inline their picture in here.
+    const CAP: usize = 2 * 1024 * 1024;
+    serde_json::from_slice(&crate::net::read_capped(resp, CAP).await?).ok()
 }
 
 #[cfg(test)]

@@ -4907,7 +4907,12 @@ mod pancake_live_tests {
         let res = p.call(&tx).await;
         println!("preflight buy -> {:?}", res.as_ref().map(|b| b.len()));
         assert!(res.is_ok(), "buy preflight reverted: {:?}", res.err());
-        let got = engine::units_to_f64(U256::from_be_slice(&res.unwrap()[..32]), 18);
+        // The router answers a multicall with one `bytes` per inner call.
+        use alloy::sol_types::SolCall;
+        let out = crate::contracts::ISwapRouter02::multicallCall::abi_decode_returns(&res.unwrap(), true)
+            .expect("multicall returns")
+            .results;
+        let got = engine::units_to_f64(U256::from_be_slice(&out[0][..32]), 18);
         println!("0.001 BNB buys {got} CAKE (spot says {})", m.spot * 0.001);
         assert!((got - m.spot * 0.001).abs() / (m.spot * 0.001) < 0.05);
     }
