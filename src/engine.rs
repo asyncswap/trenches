@@ -3086,7 +3086,9 @@ fn order_fields(o: &Order) -> Vec<String> {
             self.note("The arb buy leg quoted nothing".into());
             return Ok(());
         }
-        let wei_in = Wei::rounded(eth_in); // ETH in — 18-dec
+        // Quote IN: the quote's real decimals (ETH is 18, a stable like USDG is 6),
+        // not a blanket 1e18. Both arb pools share this quote (checked above).
+        let wei_in = Wei::of_token(eth_in, self.pool.quote.decimals());
         // Token OUT: scale by the token's real decimals, not a blanket 1e18.
         let wei_min = Wei::of_token(tok_out * self.slip_floor(), self.pool.token_decimals);
         let (to1, data1, val1) = build_swap(bk, tok, bf, true, wei_in, wei_min, self.trader);
@@ -3154,9 +3156,10 @@ fn order_fields(o: &Order) -> Vec<String> {
         }
         // Sell exactly what landed, capped to the live balance (no f64 overshoot).
         let bal_now = IERC20::new(tok, provider).balanceOf(self.trader).call().await.map(|b| Wei::exact(b._0)).unwrap_or(Wei::MAX);
-        // Token IN: real decimals. ETH out stays 18-dec.
+        // Token IN: the token's real decimals. Quote OUT: the quote's real decimals
+        // (same quote on both pools), so a 6-decimal stable quote is not scaled at 1e18.
         let s_wei_in = Wei::of_token(got, self.pool.token_decimals).min(bal_now);
-        let s_wei_min = Wei::rounded(eth_out * self.slip_floor());
+        let s_wei_min = Wei::of_token(eth_out * self.slip_floor(), self.pool.quote.decimals());
         let (to2, data2, val2) = build_swap(sk, tok, sf, false, s_wei_in, s_wei_min, self.trader);
         let label2 = format!(
             "ARB SELL {:.4} {} -> ~{:.6} {} [{}]",
