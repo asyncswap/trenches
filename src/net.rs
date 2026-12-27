@@ -58,7 +58,34 @@ pub fn public_ip(ip: IpAddr) -> bool {
         if let Some(v4) = v6.to_ipv4() {
             return public_v4(v4);
         }
-        let head = v6.segments()[0];
+        let seg = v6.segments();
+        // NAT64 well-known prefix `64:ff9b::/96` carries a v4 in the low 32 bits.
+        // `to_ipv4` does not see it, so `64:ff9b::7f00:1` is 127.0.0.1 wearing a v6
+        // address and would otherwise pass as public.
+        if seg[0] == 0x0064
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0
+        {
+            return public_v4(Ipv4Addr::new(
+                (seg[6] >> 8) as u8,
+                (seg[6] & 0xff) as u8,
+                (seg[7] >> 8) as u8,
+                (seg[7] & 0xff) as u8,
+            ));
+        }
+        // 6to4 `2002::/16` carries a v4 in bits [16:48]; `2002:a00:5::` is 10.0.0.5.
+        if seg[0] == 0x2002 {
+            return public_v4(Ipv4Addr::new(
+                (seg[1] >> 8) as u8,
+                (seg[1] & 0xff) as u8,
+                (seg[2] >> 8) as u8,
+                (seg[2] & 0xff) as u8,
+            ));
+        }
+        let head = seg[0];
         !((head & 0xfe00) == 0xfc00 || (head & 0xffc0) == 0xfe80)
     }
     match ip {
@@ -383,6 +410,36 @@ mod tests {
         assert!(!r.contains("K1") && !r.contains("K2"), "{r}");
         assert!(r.starts_with("a ") && r.ends_with(" end"), "{r}");
         assert!(r.contains("h1.example") && r.contains("h2.example"), "{r}");
+    }
+
+    #[test]
+    fn ipv6_transition_prefixes_cannot_wrap_a_private_v4() {
+        // NAT64 `64:ff9b::/96` and 6to4 `2002::/16` embed a v4 that `to_ipv4`
+        // does not see, so a private v4 wrapped in one must still be refused.
+        for (addr, embeds) in [
+            ("64:ff9b::7f00:1", "127.0.0.1"),
+            ("64:ff9b::a00:5", "10.0.0.5"),
+            ("64:ff9b::c0a8:107", "192.168.1.7"),
+            ("64:ff9b::a9fe:a9fe", "169.254.169.254"),
+            ("2002:a00:5::", "10.0.0.5 (6to4)"),
+            ("2002:7f00:1::", "127.0.0.1 (6to4)"),
+            ("2002:c0a8:107::", "192.168.1.7 (6to4)"),
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!public_ip(ip), "{addr} wraps {embeds} and must be refused");
+        }
+        // A transition address around a genuinely public v4 is still public.
+        for addr in ["64:ff9b::808:808", "2002:808:808::"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(public_ip(ip), "{addr} wraps 8.8.8.8 and should be allowed");
+        }
+        // No regression on the ranges already covered.
+        for bad in ["::1", "fc00::1", "fe80::1", "::ffff:10.0.0.5"] {
+            assert!(!public_ip(bad.parse().unwrap()), "{bad} should be refused");
+        }
+        for ok in ["2606:4700:4700::1111", "2001:4860:4860::8888"] {
+            assert!(public_ip(ok.parse().unwrap()), "{ok} should be allowed");
+        }
     }
 
     #[test]
