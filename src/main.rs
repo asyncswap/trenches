@@ -1547,23 +1547,78 @@ async fn find_v3_pool<P: Provider>(
     token: alloy::primitives::Address,
 ) -> Option<(alloy::primitives::Address, u32, bool)> {
     let factory = contracts::IV3Factory::new(contracts::v3_factory(), provider);
+    // The DEEPEST tier, not the first with anything in it, same as `find_pancake_pool`:
+    // DEGEN/WETH on Base has a 1% pool about 1/1500th the depth of its 0.3% pool, and
+    // probing 1% first sent every trade there (a 1 ETH buy filled ~80% short).
+    let mut tiers = Vec::new();
     for fee in [10000u32, 3000, 500, 100] {
-        if let Ok(p) = factory.getPool(token, contracts::weth(), fee.try_into().unwrap()).call().await {
-            let addr = p.pool;
-            if addr != alloy::primitives::Address::ZERO {
-                let liq = contracts::IV3Pool::new(addr, provider)
-                    .liquidity()
-                    .call()
-                    .await
-                    .map(|l| l._0)
-                    .unwrap_or(0);
-                if liq > 0 {
-                    return Some((addr, fee, contracts::weth() < token));
-                }
-            }
+        let Ok(p) = factory.getPool(token, contracts::weth(), fee.try_into().unwrap()).call().await else { continue };
+        if p.pool.is_zero() {
+            continue;
+        }
+        let liq = contracts::IV3Pool::new(p.pool, provider).liquidity().call().await.map(|l| l._0).unwrap_or(0);
+        tiers.push((p.pool, fee, liq));
+    }
+    let (addr, fee) = deepest_v3_tier(&tiers)?;
+    Some((addr, fee, contracts::weth() < token))
+}
+
+/// The tier with the most in-range liquidity, `None` if no tier has any. Active
+/// liquidity at the same price compares across tiers; on a tie the earlier tier wins.
+fn deepest_v3_tier(tiers: &[(alloy::primitives::Address, u32, u128)]) -> Option<(alloy::primitives::Address, u32)> {
+    let mut best: Option<(alloy::primitives::Address, u32, u128)> = None;
+    for &(pool, fee, liq) in tiers {
+        if liq > 0 && best.is_none_or(|(_, _, l)| liq > l) {
+            best = Some((pool, fee, liq));
         }
     }
-    None
+    best.map(|(pool, fee, _)| (pool, fee))
+}
+
+#[cfg(test)]
+mod v3_tier_tests {
+    use super::deepest_v3_tier;
+    use alloy::primitives::Address;
+
+    fn a(n: u8) -> Address {
+        Address::repeat_byte(n)
+    }
+
+    /// Real in-range liquidity of the DEGEN/WETH tiers on Base (Uniswap v3, Dec 2026),
+    /// in probe order 1%, 0.3%, 0.05%, 0.01%. The 0.3% pool holds the market.
+    #[test]
+    fn the_deep_tier_wins_over_a_thin_one_probed_first() {
+        let degen = [
+            (a(1), 10000, 175_894_313_290_376_282_616u128),
+            (a(2), 3000, 257_618_955_449_611_716_714_536),
+            (a(3), 500, 23_254_652_163_057_291_438),
+            (a(4), 100, 1_401_712_446_036_488_625),
+        ];
+        assert_eq!(deepest_v3_tier(&degen), Some((a(2), 3000)));
+        // AERO: same shape, 0.05% empty.
+        let aero = [
+            (a(1), 10000, 213_131_499_100_541_945_607u128),
+            (a(2), 3000, 116_114_850_427_420_081_901_512),
+            (a(3), 500, 0),
+            (a(4), 100, 1_216_599_805_542_917_864),
+        ];
+        assert_eq!(deepest_v3_tier(&aero), Some((a(2), 3000)));
+    }
+
+    #[test]
+    fn a_deep_first_tier_is_still_picked() {
+        // TOSHI: the 1% pool is the market.
+        let toshi = [(a(1), 10000, 1_444_318_160_292_333_327_034_005u128), (a(2), 3000, 291_133_401_182_676_942_656_283)];
+        assert_eq!(deepest_v3_tier(&toshi), Some((a(1), 10000)));
+    }
+
+    #[test]
+    fn empty_or_dry_tiers_give_no_pool() {
+        assert_eq!(deepest_v3_tier(&[]), None);
+        assert_eq!(deepest_v3_tier(&[(a(1), 10000, 0), (a(2), 3000, 0)]), None);
+        // A tie keeps the tier probed first.
+        assert_eq!(deepest_v3_tier(&[(a(1), 10000, 7), (a(2), 3000, 7)]), Some((a(1), 10000)));
+    }
 }
 
 /// Candidate ETH-quoted venues for a token — the routes a buy/sell is simulated
