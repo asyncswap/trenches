@@ -290,7 +290,10 @@ pub fn close_liquidity_calldata(
 /// r0/r1 are the ETH/token virtual reserves (human units). `fee` is the pool
 /// fee in hundredths-of-a-bip (3000 = 0.3%, 10000 = 1%).
 pub fn quote_out(r0: f64, r1: f64, amount_in: f64, buying: bool, fee: u32) -> f64 {
-    if r0 <= 0.0 || r1 <= 0.0 || amount_in <= 0.0 {
+    // An LP fee is at most 1_000_000 (100%). Anything above is not a fee: v4's
+    // dynamic-fee flag 0x800000 lives in that field, and reading it as one makes the
+    // net input negative and the quote nonsense. No quote is the safe answer.
+    if r0 <= 0.0 || r1 <= 0.0 || amount_in <= 0.0 || fee > 1_000_000 {
         return 0.0;
     }
     let l = (r0 * r1).sqrt();
@@ -302,6 +305,23 @@ pub fn quote_out(r0: f64, r1: f64, amount_in: f64, buying: bool, fee: u32) -> f6
     } else {
         let new_sqrt = sqrt_p + net / l;
         l * (1.0 / sqrt_p - 1.0 / new_sqrt)
+    }
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    /// v4's dynamic-fee flag (0x800000) sits in the fee field. Read as a fee it makes
+    /// the net input negative (1 - 8.39) and the quote a large negative number; it
+    /// must come back as "no quote" instead.
+    #[test]
+    fn a_dynamic_fee_flag_is_not_quoted_as_a_fee() {
+        assert_eq!(quote_out(10.0, 1e9, 0.1, true, 0x800000), 0.0);
+        assert_eq!(quote_out(10.0, 1e9, 1e6, false, 0x800000), 0.0);
+        // A real fee still quotes, and 100% is the ceiling.
+        assert!(quote_out(10.0, 1e9, 0.1, true, 10_000) > 0.0);
+        assert_eq!(quote_out(10.0, 1e9, 0.1, true, 1_000_000), 0.0);
     }
 }
 

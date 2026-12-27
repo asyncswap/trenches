@@ -383,8 +383,9 @@ fn pt_pool_from_receipt(
             && tp.get(3) == Some(&token.into_word())
             && tp.get(2) == Some(&B256::ZERO)
         {
-            if let Ok(ev) = IPoolManager::Initialize::decode_raw_log(tp.iter().copied(), lg.data().data.as_ref(), true) {
-                return Some((ev.id, ev.tickSpacing.as_i32(), ev.fee.to::<u32>()));
+            // Keep scanning past a hooked pool: only a plain one trades as `V4`.
+            if let Some(found) = native_hookless_pool(&lg.inner, token) {
+                return Some(found);
             }
         }
     }
@@ -445,15 +446,39 @@ pub fn native_v4_pool_id(token: Address, fee: u32, spacing: i32) -> B256 {
     alloy::primitives::keccak256((Address::ZERO, token, f, sp, Address::ZERO).abi_encode())
 }
 
+/// A PoolManager `Initialize` log, read as a PLAIN native-ETH v4 pool for `token`.
+///
+/// `None` for anything the `V4` kind cannot trade. That kind swaps with `hooks = 0`,
+/// so a hooked pool would be priced by its real id but traded against a key that
+/// names a different pool, usually one that cannot exist: v4 refuses a dynamic fee
+/// (`0x800000`, what most launchpad hooks use) on a hookless pool. The id check is the
+/// invariant itself: the pool that gets priced is the pool that gets traded.
+fn native_hookless_pool(lg: &alloy::primitives::Log, token: Address) -> Option<(B256, i32, u32)> {
+    use alloy::sol_types::SolEvent as _;
+    let ev = IPoolManager::Initialize::decode_raw_log(lg.data.topics().iter().copied(), lg.data.data.as_ref(), true)
+        .ok()?;
+    if ev.currency0 != Address::ZERO || ev.currency1 != token || ev.hooks != Address::ZERO {
+        return None;
+    }
+    let (fee, spacing) = (ev.fee.to::<u32>(), ev.tickSpacing.as_i32());
+    (ev.id == native_v4_pool_id(token, fee, spacing)).then_some((ev.id, spacing, fee))
+}
+
 /// The native-ETH pool for `token`, read from the initialization event.
 ///
 /// `Initialize` indexes both currencies, so this is a point lookup rather
 /// than a scan: the node answers from its log index no matter how old the
 /// pool is.
+///
+/// Only a plain (hookless) pool counts, see [`native_hookless_pool`]. The outer
+/// `Option` says whether the index gave a usable answer: `Some(None)` means it
+/// listed the token's native pools and none is plain (a hooked launchpad pool), so
+/// the caller must not sweep for it; the sweep only reads plain keys and would come
+/// back empty after 36 calls.
 pub async fn initialized_native_pool<P: Provider>(
     provider: &P,
     token: Address,
-) -> Option<(B256, i32, u32)> {
+) -> Option<Option<(B256, i32, u32)>> {
     use alloy::sol_types::SolEvent as _;
     let filter = Filter::new()
         .address(pool_manager())
@@ -472,16 +497,19 @@ pub async fn initialized_native_pool<P: Provider>(
             return None;
         }
     };
-    let lg = logs.first()?;
-    let ev = IPoolManager::Initialize::decode_raw_log(
-        lg.topics().iter().copied(),
-        lg.data().data.as_ref(),
-        true,
-    )
-    .ok()?;
-    let (fee, spacing) = (ev.fee.to::<u32>(), ev.tickSpacing.as_i32());
-    crate::trace(&format!("v4 index: {token} pool {} fee {fee} spacing {spacing}", ev.id));
-    Some((ev.id, spacing, fee))
+    // An empty answer proves nothing (a node can cap the range and still answer), so
+    // it falls through to the sweep exactly as before.
+    if logs.is_empty() {
+        return None;
+    }
+    // Every native pool for the token, not just the first: a hooked pool created
+    // earlier must not hide a plain one created later.
+    let found = logs.iter().find_map(|lg| native_hookless_pool(&lg.inner, token));
+    match found {
+        Some((id, spacing, fee)) => crate::trace(&format!("v4 index: {token} pool {id} fee {fee} spacing {spacing}")),
+        None => crate::trace(&format!("v4 index: {token} has {} native pool(s), none hookless", logs.len())),
+    }
+    Some(found)
 }
 
 pub async fn find_v4_native_pool<P: Provider>(
@@ -493,8 +521,8 @@ pub async fn find_v4_native_pool<P: Provider>(
     // the pool exactly, whatever fee and spacing it chose. The sweep below is
     // only the fallback for when that query cannot run (a node that refuses
     // the range), and it can only find keys someone thought to list.
-    if let Some(found) = initialized_native_pool(provider, token).await {
-        return Some(found);
+    if let Some(answer) = initialized_native_pool(provider, token).await {
+        return answer;
     }
     use futures::StreamExt;
     let sv = IStateView::new(state_view(), provider);
@@ -5043,6 +5071,65 @@ mod pons_v2_tests {
 #[cfg(test)]
 mod ca_tests {
     use super::*;
+
+    fn init_log(token: Address, fee: u32, spacing: i32, hooks: Address) -> alloy::primitives::Log {
+        use alloy::primitives::aliases::{I24, U160, U24};
+        use alloy::sol_types::{SolEvent as _, SolValue as _};
+        let (f, sp): (U24, I24) = (fee.try_into().unwrap(), spacing.try_into().unwrap());
+        let id = alloy::primitives::keccak256((Address::ZERO, token, f, sp, hooks).abi_encode());
+        let ev = IPoolManager::Initialize {
+            id,
+            currency0: Address::ZERO,
+            currency1: token,
+            fee: f,
+            tickSpacing: sp,
+            hooks,
+            sqrtPriceX96: U160::from(1u64) << 96,
+            tick: I24::ZERO,
+        };
+        alloy::primitives::Log { address: Address::ZERO, data: ev.encode_log_data() }
+    }
+
+    /// A launchpad pool with a hook (here a dynamic-fee one, fee 0x800000, the shape
+    /// most new native-ETH v4 launches on Base take) is not a plain pool. Reading it
+    /// as `V4` priced it by its real id but swapped with hooks = 0, against a key
+    /// that cannot exist, so every trade reverted.
+    #[test]
+    fn a_hooked_native_pool_is_not_read_as_a_plain_one() {
+        let token: Address = "0x2238fc5e703f1f7a602535977f29973058f71594".parse().unwrap();
+        let hook: Address = "0x0469a4bd3724dc86c9542f4694c976da13c450c0".parse().unwrap();
+        assert_eq!(native_hookless_pool(&init_log(token, 0x800000, 200, hook), token), None);
+        // A static fee does not make a hooked pool tradeable as `V4` either.
+        assert_eq!(native_hookless_pool(&init_log(token, 10_000, 200, hook), token), None);
+    }
+
+    /// The plain pools the `V4` kind is for are still found: the FOMOMALS
+    /// pools.trade vector, native ETH / token, 2500/25, no hook.
+    #[test]
+    fn a_plain_native_pool_is_still_found() {
+        let token: Address = "0xd6e6998d0b84debf81d244f1b203408c46a4623e".parse().unwrap();
+        let (id, spacing, fee) = native_hookless_pool(&init_log(token, 2500, 25, Address::ZERO), token).unwrap();
+        assert_eq!((spacing, fee), (25, 2500));
+        assert_eq!(format!("{id:#x}"), "0xe51001efba5c2fe71d9445ab98c7ea648f4607740fe7b84916a36a3ad3dd89f3");
+    }
+
+    /// The index lists every native pool for the token. A hooked one created first
+    /// must not hide a plain one created later (the lookup used to take `first()`).
+    #[test]
+    fn a_plain_pool_is_picked_past_an_earlier_hooked_one() {
+        let token: Address = "0xd6e6998d0b84debf81d244f1b203408c46a4623e".parse().unwrap();
+        let hook: Address = "0x0469a4bd3724dc86c9542f4694c976da13c450c0".parse().unwrap();
+        let logs = [init_log(token, 0x800000, 200, hook), init_log(token, 2500, 25, Address::ZERO)];
+        let picked = logs.iter().find_map(|lg| native_hookless_pool(lg, token));
+        assert_eq!(picked.map(|(_, spacing, fee)| (spacing, fee)), Some((25, 2500)));
+    }
+
+    #[test]
+    fn another_tokens_pool_is_not_ours() {
+        let token: Address = "0xd6e6998d0b84debf81d244f1b203408c46a4623e".parse().unwrap();
+        let other: Address = "0x1df1f09c4dd65c76746d53467361d536cdfdc719".parse().unwrap();
+        assert_eq!(native_hookless_pool(&init_log(other, 2500, 25, Address::ZERO), token), None);
+    }
 
     /// A pool id computed from a key must match what the chain published for
     /// that pool. Vector: the Initialize event of a real pools.trade instant
